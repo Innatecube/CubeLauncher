@@ -1,0 +1,4 @@
+# Google AdSense Authorized Digital Sellers (ads.txt) for CubeLauncher
+# https://cubelaunchermc.vercel.app/
+
+google.com, pub-6788851805036969, DIRECT, f08c47fec0942fa0
