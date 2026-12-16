@@ -52,6 +52,10 @@
     </div>
   </header>
 
+  <!-- Page Layout Container (Main Content + Permanent Non-Closable Ad Sidebar) -->
+  <div class="page-layout-container">
+    <main class="page-main-flow">
+
   <!-- Hero Section -->
   <section class="hero">
     <div class="container">
@@ -466,6 +470,38 @@
       </div>
     </div>
   </section>
+
+    </main>
+
+    <!-- Permanent Advertisement Sidebar (Google AdSense) -->
+    <aside class="ad-sidebar" id="adSidebar" aria-label="Advertisement Sidebar">
+      <div class="ad-sidebar-sticky">
+        <div class="ad-sidebar-card">
+          <div class="ad-sidebar-header">
+            <span class="ad-badge">SPONSORED</span>
+            <span class="ad-partner-tag">Google Ads</span>
+          </div>
+
+          <div class="ad-body">
+            <!-- Google AdSense Display Unit (Requires your data-ad-slot from AdSense > Ads > By ad unit) -->
+            <ins class="adsbygoogle"
+                 style="display:block; width:100%;"
+                 data-ad-client="ca-pub-6788851805036969"
+                 data-ad-format="auto"
+                 data-full-width-responsive="true"></ins>
+            <script>
+              (adsbygoogle = window.adsbygoogle || []).push({});
+            </script>
+          </div>
+
+          <div class="ad-sidebar-footer">
+            <span class="ad-footer-brand">Ads by Google</span>
+            <a href="https://support.google.com/adsense/answer/1638622" target="_blank" rel="noopener noreferrer" class="ad-info-link" title="About Google Ads">Ad Info</a>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div> <!-- /.page-layout-container -->
 
   <!-- Footer -->
   <footer class="footer">
