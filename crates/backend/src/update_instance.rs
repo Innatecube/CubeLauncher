@@ -51,6 +51,7 @@ struct ResolvedContent {
 }
 
 struct BlockedCurseforgeUpdate {
+    folder: ContentFolder,
     old_summary: Arc<InstanceContentSummary>,
     file: CurseforgeFile,
     project: Arc<CurseforgeProject>,
@@ -73,10 +74,38 @@ enum ResolvedUpdate {
         action: ContentUpdateAction,
     },
     Unavailable {
+        folder: ContentFolder,
         old_summary: Arc<InstanceContentSummary>,
         action: ContentUpdateAction,
         reason: String,
     },
+}
+
+fn game_version_fallbacks(version: Ustr) -> Vec<Ustr> {
+    let mut versions = vec![version];
+    let s = version.as_str();
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        if let Ok(major) = parts[0].parse::<u32>() {
+            // In Mojang's year-based versioning (26.x+), a.b.c is a hotfix of a.b (e.g. 26.4.1 -> 26.4).
+            if major >= 26 {
+                versions.push(Ustr::from(&format!("{}.{}", parts[0], parts[1])));
+            }
+        }
+    }
+    versions
+}
+
+fn disable_incompatible_mod(summary: &InstanceContentSummary) -> bool {
+    if !summary.enabled {
+        return false;
+    }
+    let mut disabled_path = summary.path.to_path_buf();
+    disabled_path.add_extension("disabled");
+    if disabled_path == summary.path.as_ref() {
+        return false;
+    }
+    fs::rename(&summary.path, &disabled_path).is_ok()
 }
 
 fn convert_icon_to_png(image_bytes: &[u8]) -> Option<Vec<u8>> {
@@ -140,94 +169,97 @@ async fn resolve_modrinth_update(
     let instance_modrinth_loader = loader.as_modrinth_loader();
     let sha1: Arc<str> = hex::encode(summary.content_summary.hash).into();
     let loaders = modrinth_target_loaders(folder, summary, loader);
+    let candidate_versions = game_version_fallbacks(version);
 
-    let mut update_result: Result<_, MetaLoadError> = Err(MetaLoadError::NonOK(404));
-    for &version_types in update_channel.modrinth_version_types_with_fallback().iter() {
-        let fetch_result = match &summary.content_summary.extra {
-            ContentType::ModrinthModpack { .. } => {
-                backend
-                    .meta
-                    .fetch(ModrinthV3VersionUpdateMetadataItem {
-                        sha1: sha1.clone(),
-                        params: VersionV3UpdateParameters {
-                            loaders: ["mrpack".into()].into(),
-                            loader_fields: VersionV3LoaderFields {
-                                mrpack_loaders: [instance_modrinth_loader].into(),
-                                game_versions: [version].into(),
+    for &candidate_version in &candidate_versions {
+        let mut update_result: Result<_, MetaLoadError> = Err(MetaLoadError::NonOK(404));
+        for &version_types in update_channel.modrinth_version_types_with_fallback().iter() {
+            let fetch_result = match &summary.content_summary.extra {
+                ContentType::ModrinthModpack { .. } => {
+                    backend
+                        .meta
+                        .fetch(ModrinthV3VersionUpdateMetadataItem {
+                            sha1: sha1.clone(),
+                            params: VersionV3UpdateParameters {
+                                loaders: ["mrpack".into()].into(),
+                                loader_fields: VersionV3LoaderFields {
+                                    mrpack_loaders: [instance_modrinth_loader].into(),
+                                    game_versions: [candidate_version].into(),
+                                },
+                                version_types,
                             },
-                            version_types,
-                        },
-                    })
-                    .await
-            },
-            _ => {
-                backend
-                    .meta
-                    .fetch(ModrinthVersionUpdateMetadataItem {
-                        sha1: sha1.clone(),
-                        params: VersionUpdateParameters {
-                            loaders: loaders.clone(),
-                            game_versions: [version].into(),
-                            version_types,
-                        },
-                    })
-                    .await
-            },
-        };
+                        })
+                        .await
+                },
+                _ => {
+                    backend
+                        .meta
+                        .fetch(ModrinthVersionUpdateMetadataItem {
+                            sha1: sha1.clone(),
+                            params: VersionUpdateParameters {
+                                loaders: loaders.clone(),
+                                game_versions: [candidate_version].into(),
+                                version_types,
+                            },
+                        })
+                        .await
+                },
+            };
 
-        if !matches!(fetch_result, Err(MetaLoadError::NonOK(404))) {
-            update_result = fetch_result;
-            break;
+            if !matches!(fetch_result, Err(MetaLoadError::NonOK(404))) {
+                update_result = fetch_result;
+                break;
+            }
         }
-    }
 
-    match update_result {
-        Ok(res) => {
-            if let Some(expected_id) = known_project_id {
-                if &res.0.project_id != expected_id {
-                    log::warn!(
-                        "Modrinth /update mismatched project id for {:?}: expected {}, got {}",
-                        summary.filename,
-                        expected_id,
-                        res.0.project_id
-                    );
+        match update_result {
+            Ok(res) => {
+                if let Some(expected_id) = known_project_id {
+                    if &res.0.project_id != expected_id {
+                        log::warn!(
+                            "Modrinth /update mismatched project id for {:?}: expected {}, got {}",
+                            summary.filename,
+                            expected_id,
+                            res.0.project_id
+                        );
+                    } else if let Some(file) = res.0.files.iter().find(|f| f.primary).or_else(|| res.0.files.first()) {
+                        return Ok((file.clone(), res.0.project_id.clone()));
+                    }
                 } else if let Some(file) = res.0.files.iter().find(|f| f.primary).or_else(|| res.0.files.first()) {
                     return Ok((file.clone(), res.0.project_id.clone()));
-                }
-            } else if let Some(file) = res.0.files.iter().find(|f| f.primary).or_else(|| res.0.files.first()) {
-                return Ok((file.clone(), res.0.project_id.clone()));
-            }
-        },
-        Err(MetaLoadError::NonOK(404)) => {},
-        Err(err) => return Err(Some(err)),
-    }
-
-    // Fallback: if we already know the Modrinth project_id, query project versions directly
-    if let Some(project_id) = known_project_id {
-        let versions_res = backend
-            .meta
-            .fetch(ModrinthProjectVersionsMetadataItem(ModrinthProjectVersionsRequest {
-                project_id: project_id.clone(),
-                game_versions: Some(Arc::new([version.as_str().into()])),
-                loaders: Some(loaders),
-            }))
-            .await;
-
-        match versions_res {
-            Ok(versions) => {
-                for &version_types in update_channel.modrinth_version_types_with_fallback().iter() {
-                    if let Some(ver) = versions.0.iter().find(|v| {
-                        !v.files.is_empty()
-                            && version_types.contains(&v.version_type.unwrap_or(ModrinthVersionType::Release))
-                    }) {
-                        if let Some(file) = ver.files.iter().find(|f| f.primary).or_else(|| ver.files.first()) {
-                            return Ok((file.clone(), project_id.clone()));
-                        }
-                    }
                 }
             },
             Err(MetaLoadError::NonOK(404)) => {},
             Err(err) => return Err(Some(err)),
+        }
+
+        // Fallback: if we already know the Modrinth project_id, query project versions directly
+        if let Some(project_id) = known_project_id {
+            let versions_res = backend
+                .meta
+                .fetch(ModrinthProjectVersionsMetadataItem(ModrinthProjectVersionsRequest {
+                    project_id: project_id.clone(),
+                    game_versions: Some(Arc::new([candidate_version.as_str().into()])),
+                    loaders: Some(loaders.clone()),
+                }))
+                .await;
+
+            match versions_res {
+                Ok(versions) => {
+                    for &version_types in update_channel.modrinth_version_types_with_fallback().iter() {
+                        if let Some(ver) = versions.0.iter().find(|v| {
+                            !v.files.is_empty()
+                                && version_types.contains(&v.version_type.unwrap_or(ModrinthVersionType::Release))
+                        }) {
+                            if let Some(file) = ver.files.iter().find(|f| f.primary).or_else(|| ver.files.first()) {
+                                return Ok((file.clone(), project_id.clone()));
+                            }
+                        }
+                    }
+                },
+                Err(MetaLoadError::NonOK(404)) => {},
+                Err(err) => return Err(Some(err)),
+            }
         }
     }
 
@@ -245,27 +277,29 @@ async fn resolve_curseforge_update(
 ) -> Result<CurseforgeFile, Option<MetaLoadError>> {
     let mod_loader_type = curseforge_target_loader(folder, summary, loader);
 
-    for &release_types in update_channel.curseforge_release_types_with_fallback().iter() {
-        let fetch_result = backend
-            .meta
-            .fetch(CurseforgeGetModFilesMetadataItem(&CurseforgeGetModFilesRequest {
-                mod_id: project_id,
-                game_version: Some(version),
-                mod_loader_type,
-                release_types: Some(release_types),
-                page_size: Some(1),
-            }))
-            .await;
+    for candidate_version in game_version_fallbacks(version) {
+        for &release_types in update_channel.curseforge_release_types_with_fallback().iter() {
+            let fetch_result = backend
+                .meta
+                .fetch(CurseforgeGetModFilesMetadataItem(&CurseforgeGetModFilesRequest {
+                    mod_id: project_id,
+                    game_version: Some(candidate_version),
+                    mod_loader_type,
+                    release_types: Some(release_types),
+                    page_size: Some(1),
+                }))
+                .await;
 
-        match fetch_result {
-            Ok(files) if !files.data.is_empty() => {
-                let file = files.data.first().unwrap().clone();
-                if file.mod_id == project_id {
-                    return Ok(file);
-                }
-            },
-            Ok(_) | Err(MetaLoadError::NonOK(404)) => continue,
-            Err(err) => return Err(Some(err)),
+            match fetch_result {
+                Ok(files) if !files.data.is_empty() => {
+                    let file = files.data.first().unwrap().clone();
+                    if file.mod_id == project_id {
+                        return Ok(file);
+                    }
+                },
+                Ok(_) | Err(MetaLoadError::NonOK(404)) => continue,
+                Err(err) => return Err(Some(err)),
+            }
         }
     }
 
@@ -306,6 +340,7 @@ async fn resolve_single_item(
                 let mut latest_hash = [0u8; 20];
                 if hex::decode_to_slice(&*install_file.hashes.sha1, &mut latest_hash).is_err() {
                     return ResolvedUpdate::Unavailable {
+                        folder,
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorInvalidHash,
                         reason: "Modrinth returned an invalid SHA-1 hash".into(),
@@ -352,6 +387,7 @@ async fn resolve_single_item(
             },
             Err(Some(err)) => {
                 return ResolvedUpdate::Unavailable {
+                    folder,
                     old_summary: summary,
                     action: ContentUpdateAction::ErrorNotFound,
                     reason: format!("Modrinth lookup error: {err}"),
@@ -360,6 +396,7 @@ async fn resolve_single_item(
             Err(None) => {
                 if !matches!(item.source, ContentSource::Manual) {
                     return ResolvedUpdate::Unavailable {
+                        folder,
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorNotFound,
                         reason: format!("No compatible {} build found on Modrinth for {}", loader.pretty_name(), version),
@@ -385,6 +422,7 @@ async fn resolve_single_item(
             Ok(file) => {
                 let Some(sha1) = file.hashes.iter().find(|h| h.algo == 1).map(|h| &h.value) else {
                     return ResolvedUpdate::Unavailable {
+                        folder,
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorInvalidHash,
                         reason: "CurseForge returned a file without a SHA-1 hash".into(),
@@ -394,6 +432,7 @@ async fn resolve_single_item(
                 let mut latest_hash = [0u8; 20];
                 if hex::decode_to_slice(&**sha1, &mut latest_hash).is_err() {
                     return ResolvedUpdate::Unavailable {
+                        folder,
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorInvalidHash,
                         reason: "CurseForge returned an invalid SHA-1 hash".into(),
@@ -452,6 +491,7 @@ async fn resolve_single_item(
                         let manual_download = ManualCurseforgeDownload::new(&file, &project, latest_hash);
                         return ResolvedUpdate::BlockedCurseforge {
                             blocked: BlockedCurseforgeUpdate {
+                                folder,
                                 old_summary: summary,
                                 file,
                                 project,
@@ -464,6 +504,7 @@ async fn resolve_single_item(
                     Err(err) => {
                         let fallback_url = format!("https://www.curseforge.com/projects/{project_id}");
                         return ResolvedUpdate::Unavailable {
+                            folder,
                             old_summary: summary,
                             action,
                             reason: format!("CurseForge blocked third-party downloads (metadata error: {err}) — {fallback_url}"),
@@ -473,6 +514,7 @@ async fn resolve_single_item(
             },
             Err(Some(err)) => {
                 return ResolvedUpdate::Unavailable {
+                    folder,
                     old_summary: summary,
                     action: ContentUpdateAction::ErrorNotFound,
                     reason: format!("CurseForge lookup error: {err}"),
@@ -480,6 +522,7 @@ async fn resolve_single_item(
             },
             Err(None) => {
                 return ResolvedUpdate::Unavailable {
+                    folder,
                     old_summary: summary,
                     action: ContentUpdateAction::ErrorNotFound,
                     reason: format!("No compatible {} build found on CurseForge for {}", loader.pretty_name(), version),
@@ -489,6 +532,7 @@ async fn resolve_single_item(
     }
 
     ResolvedUpdate::Unavailable {
+        folder,
         old_summary: summary,
         action: ContentUpdateAction::ManualInstall,
         reason: "Local/unknown source — not found on Modrinth or CurseForge".into(),
@@ -595,6 +639,7 @@ pub async fn create_updated_instance(
     }
 
     // Step 2: Update target Minecraft version, loader, and optional icon in the new instance
+    let disable_incompatible_mods = target_config.minecraft_version != version || target_config.loader != loader;
     target_config.minecraft_version = version;
     target_config.loader = loader;
     target_config.preferred_loader_version = None;
@@ -773,6 +818,7 @@ pub async fn create_updated_instance(
                     up_to_date_count += 1;
                 },
                 ResolvedUpdate::Unavailable {
+                    folder,
                     old_summary,
                     action,
                     reason,
@@ -785,7 +831,14 @@ pub async fn create_updated_instance(
                         },
                         action,
                     );
-                    unavailable_messages.push(format!("• {} — {}", display_name(&old_summary), reason));
+                    let disabled = disable_incompatible_mods
+                        && folder == ContentFolder::Mods
+                        && disable_incompatible_mod(&old_summary);
+                    if disabled {
+                        unavailable_messages.push(format!("• {} — {} (auto-disabled to prevent crash)", display_name(&old_summary), reason));
+                    } else {
+                        unavailable_messages.push(format!("• {} — {}", display_name(&old_summary), reason));
+                    }
                 },
             }
         }
@@ -902,10 +955,20 @@ pub async fn create_updated_instance(
             }
         }
 
-        skipped_blocked_cf.push(format!(
-            "• {} ({}) — author blocked third-party download: {}",
-            blocked.project.name, blocked.file.file_name, blocked.manual_download.page_url
-        ));
+        let disabled = disable_incompatible_mods
+            && blocked.folder == ContentFolder::Mods
+            && disable_incompatible_mod(&blocked.old_summary);
+        if disabled {
+            skipped_blocked_cf.push(format!(
+                "• {} ({}) — author blocked third-party download (old version auto-disabled): {}",
+                blocked.project.name, blocked.file.file_name, blocked.manual_download.page_url
+            ));
+        } else {
+            skipped_blocked_cf.push(format!(
+                "• {} ({}) — author blocked third-party download: {}",
+                blocked.project.name, blocked.file.file_name, blocked.manual_download.page_url
+            ));
+        }
     }
 
     // Refresh content folders so the Mods tab immediately reflects updated files and any remaining incompatible statuses
@@ -1013,6 +1076,22 @@ mod tests {
         assert_eq!(
             modrinth_target_loaders(ContentFolder::Shaders, &shader_pack, Loader::NeoForge).as_ref(),
             &[ModrinthLoader::Iris, ModrinthLoader::Optifine, ModrinthLoader::Canvas]
+        );
+    }
+
+    #[test]
+    fn game_version_fallbacks_only_apply_to_hotfix_drops() {
+        assert_eq!(
+            game_version_fallbacks(Ustr::from("26.4.1")),
+            vec![Ustr::from("26.4.1"), Ustr::from("26.4")]
+        );
+        assert_eq!(
+            game_version_fallbacks(Ustr::from("26.4")),
+            vec![Ustr::from("26.4")]
+        );
+        assert_eq!(
+            game_version_fallbacks(Ustr::from("1.21.4")),
+            vec![Ustr::from("1.21.4")]
         );
     }
 }
