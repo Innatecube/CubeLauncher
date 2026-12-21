@@ -890,7 +890,7 @@ fn compute_hashes(path: &Path, modal_action: &ModalAction, buffer: &mut [u8]) ->
     Ok((sha1_hex, sha512_hex, size))
 }
 
-fn compute_murmur2(path: &Path) -> Result<u32, String> {
+pub(crate) fn compute_murmur2(path: &Path) -> Result<u32, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut data = Vec::new();
     file.read_to_end(&mut data).map_err(|e| e.to_string())?;

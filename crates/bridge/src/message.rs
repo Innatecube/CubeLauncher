@@ -66,6 +66,14 @@ pub enum MessageToBackend {
         loader: Loader,
         icon: Option<EmbeddedOrRaw>,
     },
+    CreateUpdatedInstance {
+        source_id: InstanceID,
+        name: Ustr,
+        version: Ustr,
+        loader: Loader,
+        icon: Option<EmbeddedOrRaw>,
+        modal_action: ModalAction,
+    },
     DeleteInstance {
         id: InstanceID,
     },

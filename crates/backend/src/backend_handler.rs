@@ -92,6 +92,21 @@ impl BackendState {
             MessageToBackend::CreateInstance { name, version, loader, icon } => {
                 self.create_instance(&name, &version, loader, icon);
             },
+            MessageToBackend::CreateUpdatedInstance { source_id, name, version, loader, icon, modal_action } => {
+                let backend = self.clone();
+                tokio::task::spawn(async move {
+                    crate::update_instance::create_updated_instance(
+                        backend,
+                        source_id,
+                        name,
+                        version,
+                        loader,
+                        icon,
+                        modal_action,
+                    )
+                    .await;
+                });
+            },
             MessageToBackend::DeleteInstance { id } => {
                 if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
                     let result = std::fs::remove_dir_all(&instance.root_path);
