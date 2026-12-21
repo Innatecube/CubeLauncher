@@ -78,6 +78,7 @@ enum ResolvedUpdate {
         old_summary: Arc<InstanceContentSummary>,
         action: ContentUpdateAction,
         reason: String,
+        confirmed_incompatible: bool,
     },
 }
 
@@ -96,16 +97,14 @@ fn game_version_fallbacks(version: Ustr) -> Vec<Ustr> {
     versions
 }
 
-fn disable_incompatible_mod(summary: &InstanceContentSummary) -> bool {
-    if !summary.enabled {
-        return false;
+fn remove_incompatible_mod(summary: &InstanceContentSummary) -> bool {
+    let removed = fs::remove_file(&summary.path).is_ok();
+    if removed {
+        if let Some(aux_path) = crate::fs::pandora_aux_path_for_content(summary) {
+            let _ = fs::remove_file(aux_path);
+        }
     }
-    let mut disabled_path = summary.path.to_path_buf();
-    disabled_path.add_extension("disabled");
-    if disabled_path == summary.path.as_ref() {
-        return false;
-    }
-    fs::rename(&summary.path, &disabled_path).is_ok()
+    removed
 }
 
 fn convert_icon_to_png(image_bytes: &[u8]) -> Option<Vec<u8>> {
@@ -344,6 +343,7 @@ async fn resolve_single_item(
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorInvalidHash,
                         reason: "Modrinth returned an invalid SHA-1 hash".into(),
+                        confirmed_incompatible: false,
                     };
                 }
 
@@ -391,6 +391,7 @@ async fn resolve_single_item(
                     old_summary: summary,
                     action: ContentUpdateAction::ErrorNotFound,
                     reason: format!("Modrinth lookup error: {err}"),
+                    confirmed_incompatible: false,
                 };
             },
             Err(None) => {
@@ -400,6 +401,7 @@ async fn resolve_single_item(
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorNotFound,
                         reason: format!("No compatible {} build found on Modrinth for {}", loader.pretty_name(), version),
+                        confirmed_incompatible: true,
                     };
                 }
             },
@@ -426,6 +428,7 @@ async fn resolve_single_item(
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorInvalidHash,
                         reason: "CurseForge returned a file without a SHA-1 hash".into(),
+                        confirmed_incompatible: false,
                     };
                 };
 
@@ -436,6 +439,7 @@ async fn resolve_single_item(
                         old_summary: summary,
                         action: ContentUpdateAction::ErrorInvalidHash,
                         reason: "CurseForge returned an invalid SHA-1 hash".into(),
+                        confirmed_incompatible: false,
                     };
                 }
 
@@ -508,6 +512,7 @@ async fn resolve_single_item(
                             old_summary: summary,
                             action,
                             reason: format!("CurseForge blocked third-party downloads (metadata error: {err}) — {fallback_url}"),
+                            confirmed_incompatible: true,
                         };
                     },
                 }
@@ -518,6 +523,7 @@ async fn resolve_single_item(
                     old_summary: summary,
                     action: ContentUpdateAction::ErrorNotFound,
                     reason: format!("CurseForge lookup error: {err}"),
+                    confirmed_incompatible: false,
                 };
             },
             Err(None) => {
@@ -526,6 +532,7 @@ async fn resolve_single_item(
                     old_summary: summary,
                     action: ContentUpdateAction::ErrorNotFound,
                     reason: format!("No compatible {} build found on CurseForge for {}", loader.pretty_name(), version),
+                    confirmed_incompatible: true,
                 };
             },
         }
@@ -536,6 +543,7 @@ async fn resolve_single_item(
         old_summary: summary,
         action: ContentUpdateAction::ManualInstall,
         reason: "Local/unknown source — not found on Modrinth or CurseForge".into(),
+        confirmed_incompatible: true,
     }
 }
 
@@ -639,7 +647,7 @@ pub async fn create_updated_instance(
     }
 
     // Step 2: Update target Minecraft version, loader, and optional icon in the new instance
-    let disable_incompatible_mods = target_config.minecraft_version != version || target_config.loader != loader;
+    let remove_incompatible_mods = target_config.minecraft_version != version || target_config.loader != loader;
     target_config.minecraft_version = version;
     target_config.loader = loader;
     target_config.preferred_loader_version = None;
@@ -822,6 +830,7 @@ pub async fn create_updated_instance(
                     old_summary,
                     action,
                     reason,
+                    confirmed_incompatible,
                 } => {
                     meta_updates.insert(
                         ContentUpdateKey {
@@ -831,11 +840,12 @@ pub async fn create_updated_instance(
                         },
                         action,
                     );
-                    let disabled = disable_incompatible_mods
+                    let removed = remove_incompatible_mods
+                        && confirmed_incompatible
                         && folder == ContentFolder::Mods
-                        && disable_incompatible_mod(&old_summary);
-                    if disabled {
-                        unavailable_messages.push(format!("• {} — {} (auto-disabled to prevent crash)", display_name(&old_summary), reason));
+                        && remove_incompatible_mod(&old_summary);
+                    if removed {
+                        unavailable_messages.push(format!("• {} — {} (removed from new instance)", display_name(&old_summary), reason));
                     } else {
                         unavailable_messages.push(format!("• {} — {}", display_name(&old_summary), reason));
                     }
@@ -955,12 +965,12 @@ pub async fn create_updated_instance(
             }
         }
 
-        let disabled = disable_incompatible_mods
+        let removed = remove_incompatible_mods
             && blocked.folder == ContentFolder::Mods
-            && disable_incompatible_mod(&blocked.old_summary);
-        if disabled {
+            && remove_incompatible_mod(&blocked.old_summary);
+        if removed {
             skipped_blocked_cf.push(format!(
-                "• {} ({}) — author blocked third-party download (old version auto-disabled): {}",
+                "• {} ({}) — author blocked third-party download (old version removed): {}",
                 blocked.project.name, blocked.file.file_name, blocked.manual_download.page_url
             ));
         } else {
@@ -1093,5 +1103,16 @@ mod tests {
             game_version_fallbacks(Ustr::from("1.21.4")),
             vec![Ustr::from("1.21.4")]
         );
+    }
+
+    #[test]
+    fn remove_incompatible_mod_deletes_file() {
+        let temp_path = std::env::temp_dir().join(format!("cubelauncher_test_mod_{}.jar", std::process::id()));
+        fs::write(&temp_path, b"dummy").unwrap();
+        let mut summary = dummy_summary(ContentType::Fabric);
+        summary.path = Arc::from(temp_path.as_path());
+        summary.filename = temp_path.file_name().unwrap().to_string_lossy().into();
+        assert!(remove_incompatible_mod(&summary));
+        assert!(!temp_path.exists());
     }
 }
