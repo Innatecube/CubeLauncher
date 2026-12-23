@@ -34,7 +34,6 @@ pub mod root;
 pub mod settings;
 pub mod skin_renderer;
 pub mod skin_thumbnail_cache;
-pub mod splash;
 pub mod ui;
 
 #[derive(rust_embed::RustEmbed)]
@@ -133,15 +132,6 @@ pub fn start(
                         if is_main {
                             return;
                         }
-                    }
-
-                    let has_splash = windows.iter().any(|window| {
-                        window.read(cx, |window: Entity<Root>, cx| {
-                            window.read(cx).view().clone().downcast::<crate::splash::SplashScreen>().is_ok()
-                        }).unwrap_or(false)
-                    });
-                    if has_splash {
-                        return;
                     }
 
                     for window in &windows {

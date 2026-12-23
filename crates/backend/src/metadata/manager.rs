@@ -317,6 +317,53 @@ impl MetadataManager {
         }
     }
 
+    pub async fn fetch_cached_first<I: MetadataItem>(&self, item: I) -> Result<Arc<<I as MetadataItem>::T>, MetaLoadError> {
+        {
+            let state = item.state(&mut *self.states.lock());
+            let wrapper = state.lock();
+            if let MetaLoadState::Loaded(value) = &wrapper.load_state {
+                return Ok(Arc::clone(value));
+            }
+        }
+
+        if let Some(cache_file) = item.cache_file(self) {
+            let cache_file = cache_file.as_ref().to_owned();
+            let expected_hash = item.data_hash().and_then(|sha1| {
+                let mut expected_hash = [0u8; 20];
+                hex::decode_to_slice(sha1.as_str(), &mut expected_hash).ok()?;
+                Some(expected_hash)
+            });
+            let cached = tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&cache_file).ok()?;
+                if let Some(expected_hash) = expected_hash {
+                    let mut hasher = Sha1::new();
+                    hasher.update(&bytes);
+                    let actual_hash = hasher.finalize();
+                    if expected_hash != *actual_hash {
+                        return None;
+                    }
+                }
+                I::deserialize(&bytes).ok().map(Arc::new)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(value) = cached {
+                let state = item.state(&mut *self.states.lock());
+                let mut wrapper = state.lock();
+                if matches!(wrapper.load_state, MetaLoadState::Unloaded) {
+                    wrapper.load_state = MetaLoadState::Loaded(Arc::clone(&value));
+                    if item.expires() {
+                        wrapper.keep_alive = Some(self.create_expiry_keepalive(ExpirationDuration::Success));
+                    }
+                }
+                return Ok(value);
+            }
+        }
+
+        self.fetch(item).await
+    }
+
     pub async fn fetch<I: MetadataItem>(&self, item: I) -> Result<Arc<<I as MetadataItem>::T>, MetaLoadError> {
         self.fetch_with_keepalive(item, false).await.0
     }
@@ -439,6 +486,7 @@ impl MetadataManager {
         log::debug!("Loading metadata {:?}", item);
 
         let request = item.request(http_client);
+        let item_expires = item.expires();
         let expected_hash = item.data_hash().and_then(|sha1| {
             let mut expected_hash = [0u8; 20];
             hex::decode_to_slice(sha1.as_str(), &mut expected_hash).ok()?;
@@ -481,7 +529,7 @@ impl MetadataManager {
                     }
                 }).await.unwrap();
                 if let Some(meta) = meta {
-                    if expected_hash.is_some() {
+                    if expected_hash.is_some() || !item_expires {
                         return Ok(Arc::new(meta));
                     } else {
                         file_fallback = Some(Arc::new(meta));

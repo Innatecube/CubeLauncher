@@ -1549,20 +1549,7 @@ impl BackendState {
         };
 
         if is_elyby_account {
-            if let Some((mut uuid, username, custom_skin)) = selected_account_opt {
-                if let Ok(res) = self.http_client_provider.client()
-                    .get(format!("http://skinsystem.ely.by/profile/{}", username))
-                    .send()
-                    .await
-                {
-                    if let Ok(json) = res.json::<serde_json::Value>().await {
-                        if let Some(id_str) = json["id"].as_str() {
-                            if let Ok(u) = Uuid::parse_str(id_str) {
-                                uuid = u;
-                            }
-                        }
-                    }
-                }
+            if let Some((uuid, username, custom_skin)) = selected_account_opt {
                 return Some(MinecraftLoginInfo {
                     uuid,
                     username,

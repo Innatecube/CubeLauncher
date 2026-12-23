@@ -12,7 +12,6 @@ pub struct Processor {
     main_window_hidden: Arc<AtomicBool>,
     waiting_for_window: Vec<MessageToFrontend>,
     quit_coordinator: QuitCoordinator,
-    is_first_launch: bool,
     pub self_entity: Option<gpui::Entity<Processor>>,
 }
 
@@ -24,7 +23,6 @@ impl Processor {
             main_window_hidden,
             waiting_for_window: Vec::new(),
             quit_coordinator,
-            is_first_launch: true,
             self_entity: None,
         }
     }
@@ -248,37 +246,6 @@ impl Processor {
                     if res.is_ok() {
                         return;
                     }
-                }
-
-                if self.is_first_launch {
-                    self.is_first_launch = false;
-                    let (splash_handle, splash_is_alive) = crate::splash::open_splash_window(cx);
-                    let data = self.data.clone();
-                    let self_entity = self.self_entity.clone();
-
-                    cx.spawn({
-                        let splash_is_alive = splash_is_alive.clone();
-                        async move |cx| {
-                            cx.background_executor().timer(std::time::Duration::from_millis(1300)).await;
-
-                            _ = cx.update(|cx| {
-                                let main_handle = crate::open_main_window(&data, cx);
-                                if let Some(self_entity) = self_entity {
-                                    self_entity.update(cx, |p, cx| {
-                                        p.main_window_handle = Some(main_handle);
-                                        p.main_window_hidden.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        p.process_messages_waiting_for_window(cx);
-                                    });
-                                }
-
-                                splash_is_alive.store(false, std::sync::atomic::Ordering::SeqCst);
-                                _ = splash_handle.update(cx, |_, window, _| {
-                                    window.remove_window();
-                                });
-                            });
-                        }
-                    }).detach();
-                    return;
                 }
 
                 self.main_window_handle = Some(crate::open_main_window(&self.data, cx));
