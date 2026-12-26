@@ -42,6 +42,31 @@ pub struct MsaTokens {
     pub refresh: Option<Arc<str>>,
 }
 
+#[derive(Deserialize, Debug, Clone)]
+pub struct DeviceCodeResponse {
+    pub user_code: String,
+    pub device_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    #[serde(default = "default_device_code_interval")]
+    pub interval: u64,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+fn default_device_code_interval() -> u64 {
+    5
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct XboxErrorResponse {
+    #[serde(rename = "XErr")]
+    pub x_err: Option<u64>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct XboxLiveAuthenticateRequest<'a> {

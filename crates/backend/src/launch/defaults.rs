@@ -41,15 +41,18 @@ pub fn get_smart_memory_limit_mb() -> u32 {
         if total_mb >= 14000 {
             // >= 16 GB system RAM -> safe 6 GB cap (6144 MB)
             6144
-        } else if total_mb >= 7000 {
-            // 8 GB - 12 GB system RAM -> safe 4 GB cap (4096 MB)
+        } else if total_mb >= 10000 {
+            // 12 GB system RAM -> safe 4 GB cap (4096 MB)
             4096
+        } else if total_mb >= 7000 {
+            // ~8 GB system RAM (incl. integrated GPU reservation) -> safe 3 GB cap (3072 MB)
+            3072
         } else {
-            // Low memory system -> 3 GB - 4 GB
-            total_mb.saturating_sub(2048).clamp(2048, 4096)
+            // Low memory system -> 2 GB - 3 GB
+            total_mb.saturating_sub(2048).clamp(2048, 3072)
         }
     } else {
-        4096
+        3072
     }
 }
 
@@ -121,6 +124,14 @@ pub fn is_version_1_21_or_above(id: &str) -> bool {
             }
         }
     }
+    // Year-based versions: e.g. 26.1, 26.3, 26.4.1
+    if let Some((major_str, _)) = id.split_once('.') {
+        if let Ok(major) = major_str.parse::<u32>() {
+            if major >= 26 {
+                return true;
+            }
+        }
+    }
     // Snapshots: e.g. 24w..., 25w...
     if id.len() >= 3 && id.as_bytes()[2] == b'w' {
         if let Ok(year) = id[..2].parse::<u32>() {
@@ -136,6 +147,14 @@ pub fn is_version_1_20_or_above(id: &str) -> bool {
         if let Some(minor_str) = rest.split('.').next() {
             if let Ok(minor) = minor_str.parse::<u32>() {
                 return minor >= 20;
+            }
+        }
+    }
+    // Year-based versions: e.g. 26.1, 26.3, 26.4.1
+    if let Some((major_str, _)) = id.split_once('.') {
+        if let Ok(major) = major_str.parse::<u32>() {
+            if major >= 26 {
+                return true;
             }
         }
     }

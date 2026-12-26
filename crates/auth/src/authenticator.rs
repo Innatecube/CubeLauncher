@@ -1,4 +1,4 @@
-use std::{cell::OnceCell, sync::Arc, time::Duration};
+use std::{sync::{Arc, OnceLock}, time::Duration};
 
 use chrono::Utc;
 use oauth2::{
@@ -15,10 +15,11 @@ use schema::minecraft_profile::MinecraftProfileResponse;
 use crate::{
     constants,
     models::{
-        FinishedAuthorization, MinecraftAccessToken, MinecraftLoginWithXboxRequest, MinecraftLoginWithXboxResponse,
-        MsaTokens, PendingAuthorization, TokenWithExpiry, XboxLiveAuthenticateRequest,
-        XboxLiveAuthenticateRequestProperties, XboxLiveAuthenticateResponse, XboxLiveSecurityTokenRequest,
-        XboxLiveSecurityTokenRequestProperties, XboxLiveSecurityTokenResponse, XstsToken,
+        DeviceCodeResponse, FinishedAuthorization, MinecraftAccessToken, MinecraftLoginWithXboxRequest,
+        MinecraftLoginWithXboxResponse, MsaTokens, PendingAuthorization, TokenWithExpiry, XboxErrorResponse,
+        XboxLiveAuthenticateRequest, XboxLiveAuthenticateRequestProperties, XboxLiveAuthenticateResponse,
+        XboxLiveSecurityTokenRequest, XboxLiveSecurityTokenRequestProperties, XboxLiveSecurityTokenResponse,
+        XstsToken,
     },
 };
 
@@ -36,7 +37,7 @@ type OAuthClient = oauth2::Client<
 >;
 
 pub struct Authenticator {
-    oauth2_client: OnceCell<OAuthClient>,
+    oauth2_client: OnceLock<OAuthClient>,
     client: reqwest::Client,
 }
 
@@ -54,10 +55,22 @@ pub enum MsaAuthorizationError {
     ConnectionError(HttpClientError<reqwest::Error>),
     #[error("Invalid grant (token is expired, invalid or revoked)")]
     InvalidGrant,
+    #[error("Authorization was declined by the user")]
+    Declined,
+    #[error("Device code expired before sign-in completed")]
+    Expired,
+    #[error("Device code error: {0}")]
+    DeviceCodeError(String),
     #[error("External error")]
     ExternalError(Option<BasicErrorResponseType>),
     #[error("Internal error")]
     InternalError,
+}
+
+pub enum DeviceCodePollResult {
+    Pending,
+    SlowDown,
+    Complete(MsaTokens),
 }
 
 impl MsaAuthorizationError {
@@ -108,6 +121,8 @@ pub enum XboxAuthenticateError {
     SerializationError,
     #[error("Non-OK Http Status: {0}")]
     NonOkHttpStatus(reqwest::StatusCode),
+    #[error("{0}")]
+    XstsError(String),
     #[error("Missing xbox user identity")]
     MissingXui,
     #[error("Missing userhash")]
@@ -127,38 +142,126 @@ impl Authenticator {
     pub fn new(client: reqwest::Client) -> Self {
         Self {
             client,
-            oauth2_client: OnceCell::new(),
+            oauth2_client: OnceLock::new(),
         }
     }
 
-    fn oauth2_client(&self) -> &OAuthClient {
-        self.oauth2_client.get_or_init(|| {
-            let client_id = std::env::var("CUBELAUNCHER_MS_CLIENT_ID")
-                .or_else(|_| {
-                    if let Ok(appdata) = std::env::var("APPDATA") {
-                        let path = std::path::Path::new(&appdata).join("CubeLauncher").join("ms_client_id.txt");
-                        if let Ok(id) = std::fs::read_to_string(path) {
-                            let trimmed = id.trim().to_string();
-                            if !trimmed.is_empty() {
-                                return Ok(trimmed);
-                            }
-                        }
-                    }
-                    if let Ok(id) = std::fs::read_to_string("ms_client_id.txt") {
+    fn resolve_client_id() -> String {
+        std::env::var("CUBELAUNCHER_MS_CLIENT_ID")
+            .or_else(|_| {
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let path = std::path::Path::new(&appdata).join("CubeLauncher").join("ms_client_id.txt");
+                    if let Ok(id) = std::fs::read_to_string(path) {
                         let trimmed = id.trim().to_string();
                         if !trimmed.is_empty() {
                             return Ok(trimmed);
                         }
                     }
-                    Err(std::env::VarError::NotPresent)
-                })
-                .unwrap_or_else(|_| constants::CLIENT_ID.to_string());
+                }
+                if let Ok(id) = std::fs::read_to_string("ms_client_id.txt") {
+                    let trimmed = id.trim().to_string();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed);
+                    }
+                }
+                Err(std::env::VarError::NotPresent)
+            })
+            .unwrap_or_else(|_| constants::CLIENT_ID.to_string())
+    }
+
+    fn oauth2_client(&self) -> &OAuthClient {
+        self.oauth2_client.get_or_init(|| {
+            let client_id = Self::resolve_client_id();
             Client::new(ClientId::new(client_id))
                 .set_auth_type(oauth2::AuthType::RequestBody)
                 .set_auth_uri(AuthUrl::new(constants::AUTH_URL.to_string()).unwrap())
                 .set_token_uri(TokenUrl::new(constants::TOKEN_URL.to_string()).unwrap())
                 .set_redirect_uri(RedirectUrl::new(constants::REDIRECT_URL.to_string()).unwrap())
         })
+    }
+
+    pub async fn request_device_code(&self) -> Result<DeviceCodeResponse, MsaAuthorizationError> {
+        let client_id = Self::resolve_client_id();
+        let response = self
+            .client
+            .post(constants::DEVICE_CODE_URL)
+            .form(&[
+                ("client_id", client_id.as_str()),
+                ("scope", "XboxLive.signin XboxLive.offline_access"),
+            ])
+            .send()
+            .await
+            .map_err(|e| MsaAuthorizationError::ConnectionError(HttpClientError::Reqwest(Box::new(e))))?;
+
+        if response.status() != reqwest::StatusCode::OK {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(MsaAuthorizationError::DeviceCodeError(format!("HTTP {status}: {text}")));
+        }
+
+        response
+            .json::<DeviceCodeResponse>()
+            .await
+            .map_err(|e| MsaAuthorizationError::DeviceCodeError(format!("Invalid device code response: {e}")))
+    }
+
+    pub async fn poll_device_code_once(&self, device_code: &str) -> Result<DeviceCodePollResult, MsaAuthorizationError> {
+        let client_id = Self::resolve_client_id();
+        let response = self
+            .client
+            .post(constants::TOKEN_URL)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("client_id", client_id.as_str()),
+                ("device_code", device_code),
+            ])
+            .send()
+            .await
+            .map_err(|e| MsaAuthorizationError::ConnectionError(HttpClientError::Reqwest(Box::new(e))))?;
+
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| MsaAuthorizationError::ConnectionError(HttpClientError::Reqwest(Box::new(e))))?;
+
+        if status == reqwest::StatusCode::OK {
+            #[derive(serde::Deserialize)]
+            struct TokenJson {
+                access_token: String,
+                refresh_token: Option<String>,
+                expires_in: Option<u64>,
+            }
+            let parsed: TokenJson = serde_json::from_slice(&bytes)
+                .map_err(|_| MsaAuthorizationError::InternalError)?;
+            let expires_at = Utc::now() + Duration::from_secs(parsed.expires_in.unwrap_or(3600));
+            return Ok(DeviceCodePollResult::Complete(MsaTokens {
+                access: TokenWithExpiry {
+                    token: parsed.access_token.into(),
+                    expiry: expires_at,
+                },
+                refresh: parsed.refresh_token.map(Into::into),
+            }));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct ErrorJson {
+            error: String,
+            error_description: Option<String>,
+        }
+        if let Ok(err) = serde_json::from_slice::<ErrorJson>(&bytes) {
+            return match err.error.as_str() {
+                "authorization_pending" => Ok(DeviceCodePollResult::Pending),
+                "slow_down" => Ok(DeviceCodePollResult::SlowDown),
+                "authorization_declined" => Err(MsaAuthorizationError::Declined),
+                "expired_token" | "bad_verification_code" => Err(MsaAuthorizationError::Expired),
+                other => Err(MsaAuthorizationError::DeviceCodeError(
+                    err.error_description.unwrap_or_else(|| other.to_string()),
+                )),
+            };
+        }
+
+        Err(MsaAuthorizationError::DeviceCodeError(format!("HTTP {status}")))
     }
 
     pub fn create_authorization(&mut self) -> PendingAuthorization {
@@ -281,7 +384,23 @@ impl Authenticator {
         let response = self.client.post(constants::XSTS_AUTHORIZE_URL).json(&request).send().await?;
 
         if response.status() != reqwest::StatusCode::OK {
-            return Err(XboxAuthenticateError::NonOkHttpStatus(response.status()));
+            let status = response.status();
+            let bytes = response.bytes().await.unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                if let Ok(err) = serde_json::from_slice::<XboxErrorResponse>(&bytes) {
+                    if let Some(xerr) = err.x_err {
+                        let msg = match xerr {
+                            2148916233 => "This Microsoft account does not have an Xbox profile. Sign in at xbox.com to create one, then try again.".to_string(),
+                            2148916235 => "Xbox Live is not available in your country or region.".to_string(),
+                            2148916236 | 2148916237 => "This Microsoft account requires adult verification on xbox.com before signing in.".to_string(),
+                            2148916238 => "This is a child Microsoft account and must be added to a Family by an adult account before signing in.".to_string(),
+                            code => format!("Xbox Live rejected sign-in (XErr {code}){}", err.message.map(|m| format!(": {m}")).unwrap_or_default()),
+                        };
+                        return Err(XboxAuthenticateError::XstsError(msg));
+                    }
+                }
+            }
+            return Err(XboxAuthenticateError::NonOkHttpStatus(status));
         }
 
         let bytes = response.bytes().await?;

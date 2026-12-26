@@ -264,48 +264,9 @@ impl Render for SkinsPage {
                     Some(AccountSkinResult::Success { skin, variant }) => {
                         active_skin = skin.clone();
                         active_skin_variant = Some(*variant);
-                        let selected_variant = self.player_model_widget.read(cx).get_variant();
-                        let can_apply_changes = if let Some(skin) = skin {
-                            *skin != self.selected_skin || *variant != selected_variant
-                        } else {
-                            true
-                        };
                         controls = v_flex()
                             .w_full()
                             .gap_2()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(Button::new("reset-changes")
-                                        .label(t::common::reset())
-                                        .disabled(!can_apply_changes)
-                                        .on_click({
-                                            let skin = skin.clone();
-                                            let variant = *variant;
-                                            cx.listener(move |page, _, _, cx| {
-                                                if let Some(skin) = skin.clone() {
-                                                    page.select_skin(skin, variant, cx);
-                                                }
-                                                cx.notify();
-                                            })
-                                        }))
-                                    .child(Button::new("apply-changes")
-                                        .flex_1()
-                                        .label(t::common::apply_changes())
-                                        .success()
-                                        .disabled(!can_apply_changes)
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.data.backend_handle.send(MessageToBackend::SetAccountSkin {
-                                                account: uuid,
-                                                skin: page.selected_skin.clone(),
-                                                variant: selected_variant
-                                            });
-                                            page.applying_to_account = Some(uuid);
-                                            page.request_account_skin(uuid, cx);
-                                            cx.notify();
-                                        })))
-                            )
                             .child(
                                 Button::new("open-elyby")
                                     .w_full()
@@ -322,7 +283,7 @@ impl Render for SkinsPage {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0x758090))
-                                    .child("For Ely.by online servers, set your skin via Manage on Ely.by.")
+                                    .child("Ely.by does not support changing skins from third-party launchers. Use Manage on Ely.by to update your skin.")
                             )
                             .into_any_element();
                     },

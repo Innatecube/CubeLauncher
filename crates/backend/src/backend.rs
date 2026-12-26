@@ -666,24 +666,38 @@ impl BackendState {
                         message: "Login with Microsoft".into(),
                         url: pending.url.as_str().into(),
                         prevent_auto_finish: false,
+                        device_code: None,
                     });
                     self.send.send(MessageToFrontend::Refresh);
 
                     log::debug!("Starting serve_redirect server");
-                    let finished = tokio::select! {
-                        finished = serve_redirect::start_server(pending) => finished?,
+                    let msa_tokens_result = tokio::select! {
+                        finished = serve_redirect::start_server(pending) => {
+                            match finished {
+                                Ok(finished) => {
+                                    log::debug!("serve_redirect handled successfully");
+                                    modal_action.unset_visit_url();
+                                    self.send.send(MessageToFrontend::Refresh);
+                                    log::debug!("Finishing authorization, getting msa tokens");
+                                    authenticator.finish_authorization(finished).await
+                                },
+                                Err(auth::serve_redirect::ProcessAuthorizationError::IoError(io_err)) => {
+                                    log::warn!("Redirect server failed to bind/listen ({io_err}); falling back to Microsoft device code flow");
+                                    self.authenticate_with_device_code(&authenticator, modal_action).await
+                                },
+                                Err(err) => return Err(err.into()),
+                            }
+                        },
                         _ = modal_action.request_cancel.cancelled() => {
                             return Err(LoginError::CancelledByUser);
                         }
                     };
 
-                    log::debug!("serve_redirect handled successfully");
-
-                    modal_action.unset_visit_url();
-                    self.send.send(MessageToFrontend::Refresh);
-
-                    log::debug!("Finishing authorization, getting msa tokens");
-                    let msa_tokens = authenticator.finish_authorization(finished).await?;
+                    let msa_tokens = match msa_tokens_result {
+                        Ok(tokens) => tokens,
+                        Err(MsaAuthorizationError::Declined) => return Err(LoginError::CancelledByUser),
+                        Err(err) => return Err(err.into()),
+                    };
 
                     credentials.msa_access = Some(msa_tokens.access);
                     credentials.msa_refresh = msa_tokens.refresh;
@@ -741,6 +755,9 @@ impl BackendState {
                         Ok(xsts) => {
                             credentials.xsts = Some(xsts);
                         },
+                        Err(error @ XboxAuthenticateError::XstsError(_)) => {
+                            return Err(error.into());
+                        },
                         Err(error) => {
                             if !allow_backwards || error.is_connection_error() {
                                 return Err(error.into());
@@ -797,6 +814,98 @@ impl BackendState {
                     }
                 },
             }
+        }
+    }
+
+    pub async fn authenticate_with_device_code(
+        &self,
+        authenticator: &Authenticator,
+        modal_action: &ModalAction,
+    ) -> Result<auth::models::MsaTokens, MsaAuthorizationError> {
+        let device = authenticator.request_device_code().await?;
+        modal_action.set_visit_url(ModalActionVisitUrl {
+            message: format!("Enter code {} at {}", device.user_code, device.verification_uri).into(),
+            url: device.verification_uri.clone().into(),
+            prevent_auto_finish: false,
+            device_code: Some(device.user_code.clone().into()),
+        });
+        self.send.send(MessageToFrontend::Refresh);
+
+        let mut interval_secs = device.interval.max(3);
+        let deadline = Instant::now() + std::time::Duration::from_secs(device.expires_in.max(60));
+
+        loop {
+            if modal_action.has_requested_cancel() {
+                return Err(MsaAuthorizationError::Declined);
+            }
+            if Instant::now() >= deadline {
+                return Err(MsaAuthorizationError::Expired);
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {},
+                _ = modal_action.request_cancel.cancelled() => {
+                    return Err(MsaAuthorizationError::Declined);
+                }
+            }
+
+            match authenticator.poll_device_code_once(&device.device_code).await? {
+                auth::authenticator::DeviceCodePollResult::Pending => continue,
+                auth::authenticator::DeviceCodePollResult::SlowDown => {
+                    interval_secs += 5;
+                },
+                auth::authenticator::DeviceCodePollResult::Complete(tokens) => {
+                    modal_action.unset_visit_url();
+                    self.send.send(MessageToFrontend::Refresh);
+                    return Ok(tokens);
+                },
+            }
+        }
+    }
+
+    pub async fn login_with_device_code(
+        &self,
+        modal_action: &ModalAction,
+    ) -> Result<(MinecraftProfileResponse, MinecraftAccessToken), LoginError> {
+        let mut credentials = AccountCredentials::default();
+        let authenticator = Authenticator::new(self.http_client_provider.client());
+        let login_tracker = modal_action.push_tracker("Logging in with device code".into());
+        login_tracker.set_total(AUTH_STAGE_COUNT as usize + 1);
+
+        let msa_tokens = match self.authenticate_with_device_code(&authenticator, modal_action).await {
+            Ok(tokens) => tokens,
+            Err(MsaAuthorizationError::Declined) => {
+                login_tracker.set_finished(ProgressTrackerFinishType::Error);
+                return Err(LoginError::CancelledByUser);
+            },
+            Err(err) => {
+                login_tracker.set_finished(ProgressTrackerFinishType::Error);
+                return Err(err.into());
+            },
+        };
+
+        credentials.msa_access = Some(msa_tokens.access);
+        credentials.msa_refresh = msa_tokens.refresh;
+        credentials.msa_refresh_force_client_id = None;
+
+        let result = self.login(&mut credentials, Some(&login_tracker), Some(modal_action)).await;
+        match result {
+            Ok((profile, access_token)) => {
+                login_tracker.set_finished(ProgressTrackerFinishType::Normal);
+                self.cached_minecraft_profiles.write().insert(profile.id, CachedMinecraftProfile::new(profile.clone()));
+                self.update_account_info_with_profile(&profile, true);
+                if let Some(secret_storage) = self.get_secret_storage(Some(modal_action)).await {
+                    if let Err(error) = secret_storage.write_credentials(profile.id, &credentials).await {
+                        log::warn!("Unable to write credentials to keychain: {error}");
+                        self.send.send_warning("Unable to write credentials to keychain. You might need to fully log in again next time");
+                    }
+                }
+                Ok((profile, access_token))
+            },
+            Err(err) => {
+                login_tracker.set_finished(ProgressTrackerFinishType::Error);
+                Err(err)
+            },
         }
     }
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bridge::modal_action::{ModalAction, ProgressTrackerFinishType};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, WindowExt, button::{Button, ButtonVariant, ButtonVariants}, notification::Notification, v_flex
+    ActiveTheme, Disableable, StyledExt, WindowExt, button::{Button, ButtonVariant, ButtonVariants}, notification::Notification, v_flex
 };
 
 use crate::{component::{
@@ -257,42 +257,85 @@ pub fn show_modal(
 
                 let url_for_open = url.clone();
                 let url_for_copy = url.clone();
+                let device_code = visit_url.device_code.clone();
 
-                progress_entries.push(
-                    v_flex()
-                        .gap_3()
-                        .p_3()
-                        .bg(cx.theme().secondary.opacity(0.35))
-                        .border_1()
-                        .border_color(cx.theme().border)
+                let mut card = v_flex()
+                    .gap_3()
+                    .p_3()
+                    .rounded_none()
+                    .bg(cx.theme().secondary.opacity(0.35))
+                    .border_1()
+                    .border_color(cx.theme().border);
+
+                if let Some(code) = device_code {
+                    let code_for_copy = code.clone();
+                    card = card
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().foreground)
-                                .child("A browser window has opened for you to authenticate with Microsoft. If it didn't open automatically, use the buttons below:")
+                                .child("Open the Microsoft verification page and enter this code:")
                         )
                         .child(
                             gpui_component::h_flex()
                                 .gap_2()
+                                .items_center()
                                 .child(
-                                    Button::new("visit")
-                                        .info()
-                                        .icon(PandoraIcon::ExternalLink)
-                                        .label("Open in Browser")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url_for_open);
-                                        })
+                                    div()
+                                        .flex_1()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_none()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().info)
+                                        .text_xl()
+                                        .font_bold()
+                                        .text_color(cx.theme().info)
+                                        .child(SharedString::new(code))
                                 )
                                 .child(
-                                    Button::new("copy-url")
+                                    Button::new("copy-device-code")
                                         .secondary()
                                         .icon(PandoraIcon::Copy)
-                                        .label("Copy Link")
+                                        .label("Copy Code")
                                         .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(url_for_copy.to_string()));
+                                            cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()));
                                         })
                                 )
-                        )
+                        );
+                } else {
+                    card = card.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().foreground)
+                            .child("A browser window has opened for you to authenticate with Microsoft. If it didn't open automatically, use the buttons below:")
+                    );
+                }
+
+                progress_entries.push(
+                    card.child(
+                        gpui_component::h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("visit")
+                                    .info()
+                                    .icon(PandoraIcon::ExternalLink)
+                                    .label("Open in Browser")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_url(&url_for_open);
+                                    })
+                            )
+                            .child(
+                                Button::new("copy-url")
+                                    .secondary()
+                                    .icon(PandoraIcon::Copy)
+                                    .label("Copy Link")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(url_for_copy.to_string()));
+                                    })
+                            )
+                    )
                 );
             }
 

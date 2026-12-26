@@ -69,7 +69,14 @@ pub async fn start_server(
 
             let mut headers = [httparse::EMPTY_HEADER; 32];
             let mut req = httparse::Request::new(&mut headers);
-            let parsed = req.parse(&buf[..read])?;
+            let parsed = match req.parse(&buf[..read]) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    log::warn!("Ignoring malformed request on auth redirect server: {err}");
+                    _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+                    break;
+                }
+            };
 
             if parsed.is_partial() {
                 if n == 0 {

@@ -1,6 +1,7 @@
 pub const CLIENT_ID: &str = "e5226706-5096-431d-9516-ae48fe263401";
 pub const AUTH_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 pub const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+pub const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 pub const REDIRECT_URL_BASE: &str = "http://localhost:3160";
 pub const REDIRECT_URL: &str = "http://localhost:3160/auth";
 pub const SERVER_ADDRESS: &str = "127.0.0.1:3160";

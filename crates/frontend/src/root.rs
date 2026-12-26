@@ -153,6 +153,21 @@ pub fn start_new_account_login(
     modals::generic::show_modal(window, cx, title.into(), t::account::add::error().into(), modal_action);
 }
 
+pub fn start_new_account_device_code_login(
+    backend_handle: &BackendHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let modal_action = ModalAction::default();
+
+    backend_handle.send(MessageToBackend::AddNewAccountDeviceCode {
+        modal_action: modal_action.clone(),
+    });
+
+    let title = "Microsoft Sign-In (Device Code)";
+    modals::generic::show_modal(window, cx, title.into(), t::account::add::error().into(), modal_action);
+}
+
 pub fn start_instance(
     id: InstanceID,
     _name: SharedString,

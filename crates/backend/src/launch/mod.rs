@@ -138,32 +138,6 @@ impl Launcher {
         Err(std::io::Error::new(std::io::ErrorKind::Other, "Failed to download authlib-injector"))
     }
 
-    pub async fn ensure_custom_skin_loader(http_client: &reqwest::Client, target_path: &Path) -> std::io::Result<()> {
-        if target_path.exists() {
-            if let Ok(metadata) = std::fs::metadata(target_path) {
-                if metadata.len() > 100_000 {
-                    return Ok(());
-                }
-            }
-        }
-
-        log::info!("Downloading CustomSkinLoader for offline/Ely.by skin support...");
-        let url = "https://cdn.modrinth.com/data/idMHQ4n2/versions/yyYvYfZI/CustomSkinLoader_Universal-15.1.jar";
-        if let Ok(res) = http_client.get(url).send().await {
-            if let Ok(bytes) = res.bytes().await {
-                if bytes.len() > 100_000 {
-                    if let Some(parent) = target_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(target_path, bytes);
-                    return Ok(());
-                }
-            }
-        }
-
-        Err(std::io::Error::new(std::io::ErrorKind::Other, "Failed to download CustomSkinLoader"))
-    }
-
     pub async fn launch(
         &self,
         http_client: &reqwest::Client,
@@ -180,29 +154,6 @@ impl Launcher {
         if login_info.is_elyby {
             let injector_path = self.directories.libraries_dir.join("authlib-injector.jar");
             let _ = Self::ensure_authlib_injector(http_client, &injector_path).await;
-        }
-
-        if (login_info.is_elyby || login_info.custom_skin.is_some()) && instance_info.loader != Loader::Vanilla {
-            let csl_library_path = self.directories.libraries_dir.join("CustomSkinLoader_Universal-15.1.jar");
-            let _ = Self::ensure_custom_skin_loader(http_client, &csl_library_path).await;
-            if csl_library_path.exists() {
-                let mods_dir = dot_minecraft_path.join("mods");
-                let _ = std::fs::create_dir_all(&mods_dir);
-                let mut already_installed = false;
-                if let Ok(entries) = std::fs::read_dir(&mods_dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if name.contains("CustomSkinLoader") {
-                            already_installed = true;
-                            break;
-                        }
-                    }
-                }
-                if !already_installed {
-                    let dest = mods_dir.join("CustomSkinLoader_Universal-15.1.jar");
-                    let _ = std::fs::copy(&csl_library_path, &dest);
-                }
-            }
         }
 
         launch_tracker.set_total(6);
@@ -364,7 +315,7 @@ impl Launcher {
         }
 
         log::info!("Launching game process");
-        let child = launch_context.launch(http_client, &version_info, read_game_output).await?;
+        let child = launch_context.launch(&version_info, read_game_output).await?;
 
         launch_tracker.add_count(1);
 
@@ -2431,8 +2382,7 @@ pub struct LaunchContext {
 }
 
 impl LaunchContext {
-    pub async fn launch(mut self, http_client: &reqwest::Client, version_info: &MinecraftVersion, read_game_output: bool) -> std::io::Result<PandoraChild> {
-        self.prepare_skin_loader(http_client).await;
+    pub async fn launch(mut self, version_info: &MinecraftVersion, read_game_output: bool) -> std::io::Result<PandoraChild> {
 
         let mut wrapping_command: Vec<Cow<'static, OsStr>> = Vec::new();
 
@@ -2578,12 +2528,18 @@ impl LaunchContext {
         command.arg(format!("-Xms{}m", min_mb));
         command.arg(format!("-Xmx{}m", max_mb));
 
-        // 2. Modern Garbage Collection & JVM Defaults (ZGC on Java 21+ and filtering legacy flags)
+        // 2. Garbage Collection & JVM Defaults
+        // Default to tuned G1GC (smooth frame pacing & lower RAM overhead than ZGC on desktop heaps),
+        // while respecting any garbage collector flag the user explicitly configured.
         let java_major_version = read_java_major_version_fast(&self.java_path)
             .or_else(|| version_info.java_version.as_ref().map(|v| v.major_version));
         let is_java_21_or_above = match java_major_version {
             Some(v) => v >= 21,
             None => defaults::is_version_1_21_or_above(&version_info.id),
+        };
+        let is_java_17_or_above = match java_major_version {
+            Some(v) => v >= 17,
+            None => is_java_21_or_above,
         };
 
         let mut user_args: Vec<String> = Vec::new();
@@ -2596,77 +2552,64 @@ impl LaunchContext {
         }
 
         if is_java_21_or_above {
-            // Block or filter out legacy flags and conflicting collector combinations on Java 21+
+            // Strip legacy CMS flags removed in Java 21+ and -XX:+ZGenerational removed in Java 24+
+            let is_java_24_or_above = java_major_version.is_some_and(|v| v >= 24);
             user_args.retain(|arg| {
                 let lower = arg.to_ascii_lowercase();
                 !lower.contains("useconcmarksweepgc")
                     && !lower.contains("cmsincremental")
                     && !lower.contains("cmsinitiating")
                     && !lower.contains("usecmsinitiating")
-                    && !lower.contains("useparallelgc")
-                    && !lower.contains("useparalleloldgc")
-                    && !lower.contains("useserialgc")
-                    && !lower.contains("useg1gc")
-                    && !lower.contains("g1reservepercent")
-                    && !lower.contains("g1heapregionsize")
-                    && !lower.contains("g1newsizepercent")
-                    && !lower.contains("g1maxnewsizepercent")
-                    && !lower.contains("initiatingheapoccupancypercent")
-                    && !lower.contains("g1mixedgclivethresholdpercent")
+                    && !(is_java_24_or_above && lower.contains("zgenerational"))
             });
-
-            // Ensure modern ZGC flags are automatically injected:
-            // -XX:+UnlockExperimentalVMOptions -XX:+UseZGC -XX:+ZGenerational
-            let has_use_zgc = user_args.iter().any(|arg| arg.eq_ignore_ascii_case("-XX:+UseZGC"));
-            let has_zgen = user_args.iter().any(|arg| arg.eq_ignore_ascii_case("-XX:+ZGenerational"));
-            let has_experimental = user_args.iter().any(|arg| arg.eq_ignore_ascii_case("-XX:+UnlockExperimentalVMOptions"));
-
-            if !has_experimental {
-                command.arg("-XX:+UnlockExperimentalVMOptions");
-            }
-            if !has_use_zgc {
-                command.arg("-XX:+UseZGC");
-            }
-            let is_under_java_24 = java_major_version.is_none_or(|v| v < 24);
-            if is_under_java_24 {
-                if !has_zgen {
-                    command.arg("-XX:+ZGenerational");
-                }
-            } else {
-                user_args.retain(|arg| !arg.eq_ignore_ascii_case("-XX:+ZGenerational"));
-            }
         } else {
-            // Filter out flags that are incompatible with Java < 21 to prevent JVM startup crashes
+            // Strip flags incompatible with Java < 21 to prevent JVM startup crashes
+            let is_under_java_15 = java_major_version.is_none_or(|v| v < 15);
             user_args.retain(|arg| {
                 let lower = arg.to_ascii_lowercase();
-                // -XX:+ZGenerational does not exist on Java < 21
                 !lower.contains("zgenerational")
+                    && !(is_under_java_15 && lower.contains("usezgc"))
             });
+        }
 
-            let is_under_java_15 = java_major_version.is_none_or(|v| v < 15);
-            if is_under_java_15 {
-                user_args.retain(|arg| {
-                    let lower = arg.to_ascii_lowercase();
-                    // -XX:+UseZGC does not exist on Java 8 / < 15 and causes "Unrecognized VM option 'UseZGC'"
-                    !lower.contains("usezgc")
-                });
-            }
+        // Remove leftover UnlockExperimentalVMOptions if no other experimental options are provided
+        if user_args.len() == 1 && user_args[0].eq_ignore_ascii_case("-XX:+UnlockExperimentalVMOptions") {
+            user_args.clear();
+        }
 
-            // Remove leftover UnlockExperimentalVMOptions if no other experimental options are provided
-            if user_args.len() == 1 && user_args[0].eq_ignore_ascii_case("-XX:+UnlockExperimentalVMOptions") {
-                user_args.clear();
-            }
+        let has_gc_flag = user_args.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower.contains("useg1gc")
+                || lower.contains("useparallelgc")
+                || lower.contains("useparalleloldgc")
+                || lower.contains("useserialgc")
+                || lower.contains("useconcmarksweepgc")
+                || lower.contains("usezgc")
+                || lower.contains("useshenandoahgc")
+        });
 
-            // If no garbage collector flag is configured on legacy Java (Java 8), provide -XX:+UseG1GC
-            let has_gc_flag = user_args.iter().any(|arg| {
-                let lower = arg.to_ascii_lowercase();
-                lower.contains("useg1gc")
-                    || lower.contains("useparallelgc")
-                    || lower.contains("useserialgc")
-                    || lower.contains("useconcmarksweepgc")
-                    || lower.contains("usezgc")
-            });
-            if !has_gc_flag && is_under_java_15 {
+        if !has_gc_flag {
+            if is_java_17_or_above {
+                command.arg("-XX:+UseG1GC");
+                command.arg("-XX:+ParallelRefProcEnabled");
+                command.arg("-XX:MaxGCPauseMillis=200");
+                command.arg("-XX:+UnlockExperimentalVMOptions");
+                command.arg("-XX:+DisableExplicitGC");
+                command.arg("-XX:+PerfDisableSharedMem");
+                if max_mb >= 2048 {
+                    command.arg("-XX:G1NewSizePercent=30");
+                    command.arg("-XX:G1MaxNewSizePercent=40");
+                    command.arg("-XX:G1HeapRegionSize=8M");
+                    command.arg("-XX:G1ReservePercent=20");
+                    command.arg("-XX:G1HeapWastePercent=5");
+                    command.arg("-XX:G1MixedGCCountTarget=4");
+                    command.arg("-XX:InitiatingHeapOccupancyPercent=15");
+                    command.arg("-XX:G1MixedGCLiveThresholdPercent=90");
+                    command.arg("-XX:G1RSetUpdatingPauseTimePercent=5");
+                    command.arg("-XX:SurvivorRatio=32");
+                    command.arg("-XX:MaxTenuringThreshold=1");
+                }
+            } else {
                 command.arg("-XX:+UseG1GC");
             }
         }
@@ -2906,105 +2849,6 @@ impl LaunchContext {
                     OsStr::new("").into()
                 }
             },
-        }
-    }
-
-    async fn prepare_skin_loader(&self, http_client: &reqwest::Client) {
-        let username = &self.login_info.username;
-        let csl_dirs = [
-            self.game_dir.join("CustomSkinLoader"),
-            self.game_dir.parent().unwrap_or(&self.game_dir).join("CustomSkinLoader"),
-        ];
-
-        let csl_json = r#"{
-  "version": "15.0.1",
-  "enable": true,
-  "loadlist": [
-    {
-      "name": "LocalSkin",
-      "type": "Legacy",
-      "checkPNG": false,
-      "skin": "LocalSkin/skins/{USERNAME}.png",
-      "model": "auto",
-      "cape": "LocalSkin/capes/{USERNAME}.png",
-      "elytra": "LocalSkin/elytras/{USERNAME}.png"
-    },
-    {
-      "name": "ElyBy",
-      "type": "ElyByAPI"
-    },
-    {
-      "name": "ElyByCustom",
-      "type": "CustomSkinAPI",
-      "root": "http://skinsystem.ely.by/textures/"
-    },
-    {
-      "name": "Mojang",
-      "type": "MojangAPI"
-    }
-  ]
-}"#;
-
-        for csl_dir in &csl_dirs {
-            let config_path = csl_dir.join("CustomSkinLoader.json");
-            let needs_write = std::fs::read_to_string(&config_path)
-                .map(|existing| existing != csl_json)
-                .unwrap_or(true);
-            if needs_write {
-                let _ = std::fs::create_dir_all(csl_dir.join("LocalSkin").join("skins"));
-                let _ = std::fs::create_dir_all(csl_dir.join("LocalSkin").join("capes"));
-                let _ = std::fs::write(&config_path, csl_json);
-            }
-        }
-
-        // Re-enable CustomSkinLoader if it was disabled in mods folder
-        let mods_dir = self.game_dir.join("mods");
-        if let Ok(entries) = std::fs::read_dir(&mods_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.contains("CustomSkinLoader") && name.ends_with(".disabled") {
-                    let new_name = name.trim_end_matches(".disabled");
-                    let _ = std::fs::rename(entry.path(), mods_dir.join(new_name));
-                }
-            }
-        }
-
-        // If account has custom skin or is ElyBy, ensure skin is available locally in LocalSkin/skins/{username}.png
-        let skin_dest = self.game_dir.join("CustomSkinLoader").join("LocalSkin").join("skins").join(format!("{username}.png"));
-        if let Some(skin_bytes) = &self.login_info.custom_skin {
-            let _ = std::fs::create_dir_all(skin_dest.parent().unwrap_or(&self.game_dir));
-            let _ = std::fs::write(&skin_dest, &**skin_bytes);
-            if let Some(parent) = self.game_dir.parent() {
-                let parent_dest = parent.join("CustomSkinLoader").join("LocalSkin").join("skins").join(format!("{username}.png"));
-                let _ = std::fs::create_dir_all(parent_dest.parent().unwrap_or(parent));
-                let _ = std::fs::write(&parent_dest, &**skin_bytes);
-            }
-        } else if self.login_info.is_elyby && !skin_dest.exists() {
-            // Fetch Ely.by skin in the background so it never stalls game launch
-            let client = http_client.clone();
-            let username = username.clone();
-            let parent_dest = self.game_dir.parent().map(|parent| {
-                parent.join("CustomSkinLoader").join("LocalSkin").join("skins").join(format!("{username}.png"))
-            });
-            tokio::spawn(async move {
-                let url = format!("http://skinsystem.ely.by/skins/{username}.png");
-                if let Ok(resp) = client.get(url).timeout(std::time::Duration::from_secs(5)).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            if let Some(dir) = skin_dest.parent() {
-                                let _ = std::fs::create_dir_all(dir);
-                            }
-                            let _ = std::fs::write(&skin_dest, &bytes);
-                            if let Some(parent_dest) = parent_dest {
-                                if let Some(dir) = parent_dest.parent() {
-                                    let _ = std::fs::create_dir_all(dir);
-                                }
-                                let _ = std::fs::write(&parent_dest, &bytes);
-                            }
-                        }
-                    }
-                }
-            });
         }
     }
 }

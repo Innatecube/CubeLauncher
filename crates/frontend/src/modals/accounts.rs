@@ -500,6 +500,7 @@ pub fn open_add_account_dialog(backend_handle: &BackendHandle, window: &mut Wind
     let bh = backend_handle.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let bh1 = bh.clone();
+        let bh_dev = bh.clone();
         let bh2 = bh.clone();
         let bh3 = bh.clone();
 
@@ -518,10 +519,22 @@ pub fn open_add_account_dialog(backend_handle: &BackendHandle, window: &mut Wind
                             .h_10()
                             .info()
                             .icon(PandoraIcon::Plus)
-                            .label("Microsoft (Official)")
+                            .label("Microsoft (Browser)")
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 crate::root::start_new_account_login(&bh1, window, cx);
+                            })
+                    )
+                    .child(
+                        Button::new("add-microsoft-device-code-pick")
+                            .w_full()
+                            .h_10()
+                            .secondary()
+                            .icon(PandoraIcon::Link)
+                            .label("Microsoft (Device Code)")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                crate::root::start_new_account_device_code_login(&bh_dev, window, cx);
                             })
                     )
                     .child(

@@ -1394,6 +1394,7 @@ impl BackendState {
                             message: format!("Open {}", url).into(),
                             url: url.into(),
                             prevent_auto_finish: true,
+                            device_code: None,
                         });
                         modal_action.set_finished();
                     } else {
@@ -1413,6 +1414,19 @@ impl BackendState {
             },
             MessageToBackend::AddNewAccount { modal_action } => {
                 self.login_flow(&modal_action, None).await;
+                modal_action.set_finished();
+            },
+            MessageToBackend::AddNewAccountDeviceCode { modal_action } => {
+                if let Err(err) = self.login_with_device_code(&modal_action).await {
+                    if !matches!(err, crate::backend::LoginError::CancelledByUser) {
+                        let error_msg: Arc<str> = match err {
+                            crate::backend::LoginError::NotOwned => "This Microsoft account does not own Minecraft: Java Edition.".into(),
+                            crate::backend::LoginError::XboxAuthenticateError(auth::authenticator::XboxAuthenticateError::XstsError(msg)) => msg.into(),
+                            other => format!("Error logging in: {other}").into(),
+                        };
+                        modal_action.set_finished_with_error(error_msg);
+                    }
+                }
                 modal_action.set_finished();
             },
             MessageToBackend::AddOfflineAccount { name, uuid } => {
@@ -1662,20 +1676,20 @@ impl BackendState {
                         }
                     };
 
-                    if let Some(skin) = custom_skin {
-                        _ = result.send(AccountSkinResult::Success {
-                            skin: Some(skin),
-                            variant: custom_variant.unwrap_or(SkinVariant::Classic),
-                        });
-                        return;
-                    }
-
                     if is_elyby {
                         if let Some(username) = elyby_username {
                             let skin_url: Arc<str> = format!("http://skinsystem.ely.by/skins/{username}.png").into();
                             SkinManager::frontend_request(&backend, skin_url, SkinVariant::Classic, result);
                             return;
                         }
+                    }
+
+                    if let Some(skin) = custom_skin {
+                        _ = result.send(AccountSkinResult::Success {
+                            skin: Some(skin),
+                            variant: custom_variant.unwrap_or(SkinVariant::Classic),
+                        });
+                        return;
                     }
 
                     if is_offline {
@@ -1696,13 +1710,22 @@ impl BackendState {
                 });
             },
             MessageToBackend::SetAccountSkin { account, skin, variant } => {
-                let is_non_microsoft = {
+                let (is_elyby, is_offline) = {
                     let mut account_info = self.account_info.write();
-                    account_info.get().accounts.get(&account).map(|a| a.is_elyby || a.offline).unwrap_or(false)
+                    account_info
+                        .get()
+                        .accounts
+                        .get(&account)
+                        .map(|a| (a.is_elyby, a.offline))
+                        .unwrap_or((false, false))
                 };
 
-                if is_non_microsoft {
-                    let mut username_opt = None;
+                if is_elyby {
+                    self.send.send_error("Ely.by does not allow changing skins from third-party launchers. Please use ely.by/skin-manager.");
+                    return;
+                }
+
+                if is_offline {
                     self.account_info.write().modify(|info| {
                         if let Some(acc) = info.accounts.get_mut(&account) {
                             acc.custom_skin = Some(skin.clone());
@@ -1725,26 +1748,8 @@ impl BackendState {
                                     acc.head = Some(schema::unique_bytes::UniqueBytes::new(&head_bytes));
                                 }
                             }
-                            username_opt = Some(acc.username.clone());
                         }
                     });
-
-                    // Sync to CustomSkinLoader for all instances
-                    if let Some(username) = username_opt {
-                        let root_paths: Vec<_> = self.instance_state.read().instances.iter().map(|inst| inst.root_path.clone()).collect();
-                        for root_path in root_paths {
-                            let csl_dirs = [
-                                root_path.join(".minecraft").join("CustomSkinLoader"),
-                                root_path.join("minecraft").join("CustomSkinLoader"),
-                                root_path.join("CustomSkinLoader"),
-                            ];
-                            for csl_dir in &csl_dirs {
-                                let skin_path = csl_dir.join("LocalSkin").join("skins").join(format!("{username}.png"));
-                                let _ = std::fs::create_dir_all(skin_path.parent().unwrap());
-                                let _ = std::fs::write(&skin_path, &*skin);
-                            }
-                        }
-                    }
 
                     let msg = self.account_info.write().get().create_update_message();
                     self.send.send(msg);
@@ -1755,33 +1760,6 @@ impl BackendState {
                     self.send.send_error("Unable to get access token");
                     return;
                 };
-
-                // Also update local custom skin and head for Microsoft account:
-                self.account_info.write().modify(|info| {
-                    if let Some(acc) = info.accounts.get_mut(&account) {
-                        acc.custom_skin = Some(skin.clone());
-                        acc.custom_skin_variant = Some(variant);
-
-                        if let Ok(image) = image::load_from_memory(&skin) {
-                            let mut head = image.crop_imm(8, 8, 8, 8);
-                            let head_overlay = image.crop_imm(40, 8, 8, 8);
-                            image::imageops::overlay(&mut head, &head_overlay, 0, 0);
-
-                            let mut head_bytes = Vec::new();
-                            let mut cursor = std::io::Cursor::new(&mut head_bytes);
-                            let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                                &mut cursor,
-                                image::codecs::png::CompressionType::Best,
-                                Default::default(),
-                            );
-                            if head.write_with_encoder(encoder).is_ok() {
-                                acc.head = Some(schema::unique_bytes::UniqueBytes::new(&head_bytes));
-                            }
-                        }
-                    }
-                });
-                let msg = self.account_info.write().get().create_update_message();
-                self.send.send(msg);
 
                 let variant_str = match variant {
                     SkinVariant::Slim => "slim",
@@ -1827,6 +1805,30 @@ impl BackendState {
                     return;
                 } else if let Ok(profile) = response.json().await {
                     self.cached_minecraft_profiles.write().insert(account, CachedMinecraftProfile::new(profile));
+                    self.account_info.write().modify(|info| {
+                        if let Some(acc) = info.accounts.get_mut(&account) {
+                            acc.custom_skin = None;
+                            acc.custom_skin_variant = None;
+                            if let Ok(image) = image::load_from_memory(&skin) {
+                                let mut head = image.crop_imm(8, 8, 8, 8);
+                                let head_overlay = image.crop_imm(40, 8, 8, 8);
+                                image::imageops::overlay(&mut head, &head_overlay, 0, 0);
+
+                                let mut head_bytes = Vec::new();
+                                let mut cursor = std::io::Cursor::new(&mut head_bytes);
+                                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                                    &mut cursor,
+                                    image::codecs::png::CompressionType::Best,
+                                    Default::default(),
+                                );
+                                if head.write_with_encoder(encoder).is_ok() {
+                                    acc.head = Some(schema::unique_bytes::UniqueBytes::new(&head_bytes));
+                                }
+                            }
+                        }
+                    });
+                    let msg = self.account_info.write().get().create_update_message();
+                    self.send.send(msg);
                 }
             },
             MessageToBackend::GetAccountCapes { account, result } => {
@@ -2521,6 +2523,7 @@ impl BackendState {
                 login_tracker.set_finished(ProgressTrackerFinishType::Error);
                 let error_msg: Arc<str> = match err {
                     crate::backend::LoginError::NotOwned => "This Microsoft account does not own Minecraft: Java Edition.".into(),
+                    crate::backend::LoginError::XboxAuthenticateError(auth::authenticator::XboxAuthenticateError::XstsError(msg)) => msg.clone().into(),
                     _ => format!("Error logging in: {}", &err).into(),
                 };
                 modal_action.set_finished_with_error(error_msg);

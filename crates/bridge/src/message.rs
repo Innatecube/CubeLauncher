@@ -281,6 +281,9 @@ pub enum MessageToBackend {
     AddNewAccount {
         modal_action: ModalAction,
     },
+    AddNewAccountDeviceCode {
+        modal_action: ModalAction,
+    },
     AddOfflineAccount {
         name: Arc<str>,
         uuid: Uuid
