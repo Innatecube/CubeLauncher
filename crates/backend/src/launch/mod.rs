@@ -2614,6 +2614,34 @@ impl LaunchContext {
             }
         }
 
+        // Java 25+: enable JEP 519 Compact Object Headers (production flag) for lower RAM & GC pressure
+        let is_java_25_or_above = java_major_version.is_some_and(|v| v >= 25);
+        let has_coh_flag = user_args
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().contains("usecompactobjectheaders"));
+        if is_java_25_or_above && !has_coh_flag {
+            command.arg("-XX:+UseCompactObjectHeaders");
+        }
+
+        // Java 21+: use static CDS archive for faster JVM/JDK class loading (auto-generated in background if missing)
+        let has_cds_flag = user_args.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower.starts_with("-xshare:") || lower.contains("sharedarchivefile")
+        });
+        if is_java_21_or_above && !has_cds_flag {
+            let use_coh_archive = is_java_25_or_above && !has_coh_flag;
+            let archive_name = if use_coh_archive { "classes_coh.jsa" } else { "classes.jsa" };
+            let archive_path = java_path_parent.join("server").join(archive_name);
+            if archive_path.is_file() {
+                command.arg("-Xshare:auto");
+                let mut archive_arg = OsString::from("-XX:SharedArchiveFile=");
+                archive_arg.push(archive_path.as_os_str());
+                command.arg(archive_arg);
+            } else if archive_path.parent().is_some_and(|p| p.is_dir()) {
+                spawn_cds_archive_dump(java_path_parent.to_path_buf(), archive_path, use_coh_archive);
+            }
+        }
+
         for arg in user_args {
             command.arg(arg);
         }
@@ -2872,6 +2900,58 @@ fn read_java_major_version_fast(java_binary: &Path) -> Option<u32> {
     let java_root = bin_dir.parent()?;
     let contents = std::fs::read_to_string(java_root.join("release")).ok()?;
     parse_java_major_version_from_release(&contents)
+}
+
+fn spawn_cds_archive_dump(bin_dir: PathBuf, archive_path: PathBuf, use_coh: bool) {
+    static IN_PROGRESS: OnceLock<parking_lot::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let set = IN_PROGRESS.get_or_init(|| parking_lot::Mutex::new(HashSet::new()));
+    if !set.lock().insert(archive_path.clone()) {
+        return;
+    }
+
+    let java_exe = if cfg!(windows) {
+        bin_dir.join("java.exe")
+    } else {
+        bin_dir.join("java")
+    };
+    if !java_exe.is_file() {
+        set.lock().remove(&archive_path);
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new(&java_exe);
+        cmd.arg("-Xshare:dump");
+        if use_coh {
+            cmd.arg("-XX:+UseCompactObjectHeaders");
+        }
+        let mut archive_arg = OsString::from("-XX:SharedArchiveFile=");
+        archive_arg.push(archive_path.as_os_str());
+        cmd.arg(archive_arg);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.status() {
+            Ok(status) if status.success() => {
+                log::info!("Generated CDS shared archive at {:?}", archive_path);
+            },
+            Ok(status) => {
+                log::warn!("CDS archive dump exited with {status} for {:?}", archive_path);
+            },
+            Err(err) => {
+                log::warn!("Failed to generate CDS archive {:?}: {err}", archive_path);
+            },
+        }
+        if let Some(set) = IN_PROGRESS.get() {
+            set.lock().remove(&archive_path);
+        }
+    });
 }
 
 #[cfg(test)]
