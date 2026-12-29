@@ -292,7 +292,9 @@ async fn import_accounts_from_atlauncher(backend: &BackendState, import_job: &Im
             accounts.accounts.insert(account.uuid, BackendAccount {
                 username: account.minecraft_username.clone().into(),
                 offline: false,
-                is_elyby: false,
+                is_cubelauncher: false,
+                access_token: None,
+                client_token: None,
                 head: None,
                 custom_skin: None,
                 custom_skin_variant: None,

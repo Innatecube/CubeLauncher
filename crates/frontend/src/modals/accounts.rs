@@ -66,7 +66,7 @@ impl Render for AccountDragPreview {
         };
 
         let badge_color = match self.badge_text {
-            "Ely.by" => cx.theme().info,
+            "Cube" => cx.theme().info,
             "Offline" => cx.theme().muted_foreground,
             _ => cx.theme().accent_foreground,
         };
@@ -183,12 +183,12 @@ impl Render for Accounts {
             let account_name = account.username(InterfaceConfig::get(cx).hide_usernames);
 
             let selected = Some(account.uuid) == selected_account;
-            let is_elyby = account.is_elyby;
+            let is_cubelauncher = account.is_cubelauncher;
             let is_offline = account.offline;
             let group_name: SharedString = format!("account-row-{account_index}").into();
             let uuid = account.uuid;
-            let (badge_text, badge_color) = if is_elyby {
-                ("Ely.by", cx.theme().info)
+            let (badge_text, badge_color) = if is_cubelauncher {
+                ("Cube", cx.theme().info)
             } else if is_offline {
                 ("Offline", cx.theme().muted_foreground)
             } else {
@@ -283,7 +283,7 @@ impl Render for Accounts {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_none()
-                                .bg(if badge_text == "Ely.by" {
+                                .bg(if badge_text == "Cube" {
                                     cx.theme().info.opacity(0.18)
                                 } else if badge_text == "Microsoft" {
                                     gpui::rgb(0x2563eb).opacity(0.2).into()
@@ -336,16 +336,16 @@ impl Render for Accounts {
                             })
                     )
                     .child(
-                        Button::new("add-elyby")
+                        Button::new("add-cubelauncher")
                             .flex_1()
                             .h_9()
                             .success()
                             .icon(PandoraIcon::Plus)
-                            .label("Ely.by")
+                            .label("CubeLauncher")
                             .on_click({
                                 let backend_handle = self.backend_handle.clone();
                                 move |_, window, cx| {
-                                    open_add_elyby_dialog(&backend_handle, window, cx);
+                                    open_cubelauncher_account_dialog(&backend_handle, window, cx);
                                 }
                             })
                     )
@@ -397,45 +397,126 @@ impl Render for Accounts {
     }
 }
 
-pub fn open_add_elyby_dialog(backend_handle: &BackendHandle, window: &mut Window, cx: &mut App) {
+pub fn open_cubelauncher_account_dialog(backend_handle: &BackendHandle, window: &mut Window, cx: &mut App) {
     crate::root::capture_backdrop_blur(window, cx);
+    let is_register = cx.new(|_| false);
     let name_input = cx.new(|cx| {
-        InputState::new(window, cx)
+        InputState::new(window, cx).placeholder("3-16 letters, numbers, or _")
+    });
+    let password_input = cx.new(|cx| {
+        InputState::new(window, cx).masked(true).placeholder("At least 6 characters")
     });
     let backend_handle = backend_handle.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
+        let register_mode = *is_register.read(cx);
         let username = name_input.read(cx).value();
-        let valid_name = username.len() >= 1 && username.len() <= 16 &&
-            username.as_bytes().iter().all(|c| *c > 32 && *c < 127);
+        let password = password_input.read(cx).value();
+
+        let valid_name = username.len() >= 3
+            && username.len() <= 16
+            && username.as_bytes().iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        let valid_password = password.len() >= 6 && password.len() <= 128;
+        let valid = valid_name && valid_password;
+
+        let mode_login = is_register.clone();
+        let mode_register = is_register.clone();
+        let mut login_tab = Button::new("cl-mode-login")
+            .flex_1()
+            .h_8()
+            .label("Sign In")
+            .on_click(move |_, _, cx| {
+                mode_login.update(cx, |m, cx| {
+                    *m = false;
+                    cx.notify();
+                });
+            });
+        let mut register_tab = Button::new("cl-mode-register")
+            .flex_1()
+            .h_8()
+            .label("Create Account")
+            .on_click(move |_, _, cx| {
+                mode_register.update(cx, |m, cx| {
+                    *m = true;
+                    cx.notify();
+                });
+            });
+        if register_mode {
+            login_tab = login_tab.ghost();
+            register_tab = register_tab.info();
+        } else {
+            login_tab = login_tab.info();
+            register_tab = register_tab.ghost();
+        }
 
         let backend_handle = backend_handle.clone();
-        let mut add_button = Button::new("add-elyby-submit").label(t::account::add::submit()).disabled(!valid_name).on_click(move |_, window, cx| {
-            window.close_all_dialogs(cx);
+        let submit_label = if register_mode { "Create Account" } else { "Sign In" };
+        let mut submit_button = Button::new("cubelauncher-auth-submit")
+            .w_full()
+            .h_9()
+            .label(submit_label)
+            .disabled(!valid)
+            .on_click(move |_, window, cx| {
+                window.close_all_dialogs(cx);
 
-            let uuid: u128 = rand::thread_rng().r#gen();
-            let uuid = (uuid & !0xF0000000000000000000) | 0x30000000000000000000;
-            let uuid = Uuid::from_u128(uuid);
+                let modal_action = bridge::modal_action::ModalAction::default();
+                let (title, err_title) = if register_mode {
+                    ("Creating CubeLauncher Account", "Account Registration Failed")
+                } else {
+                    ("Signing In to CubeLauncher", "Sign In Failed")
+                };
 
-            backend_handle.send(MessageToBackend::AddElyByAccount {
-                name: username.clone().into(),
-                uuid,
+                if register_mode {
+                    backend_handle.send(MessageToBackend::RegisterCubeLauncherAccount {
+                        username: username.clone().into(),
+                        password: password.clone().into(),
+                        modal_action: modal_action.clone(),
+                    });
+                } else {
+                    backend_handle.send(MessageToBackend::LoginCubeLauncherAccount {
+                        username: username.clone().into(),
+                        password: password.clone().into(),
+                        modal_action: modal_action.clone(),
+                    });
+                }
+
+                crate::modals::generic::show_modal(
+                    window,
+                    cx,
+                    title.into(),
+                    err_title.into(),
+                    modal_action,
+                );
             });
-        });
 
-        if valid_name {
-            add_button = add_button.success();
+        if valid {
+            submit_button = submit_button.success();
         }
 
         dialog
             .w(px(420.0))
             .close_button(true)
             .overlay_closable(true)
-            .title(t::account::add::elyby())
-            .child(v_flex()
-                .gap_3()
-                .pt_1()
-                .child(crate::labelled(t::account::name(), Input::new(&name_input)))
-                .child(add_button)
+            .title(t::account::add::cubelauncher())
+            .child(
+                v_flex()
+                    .gap_3()
+                    .pt_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .w_full()
+                            .child(login_tab)
+                            .child(register_tab)
+                    )
+                    .child(crate::labelled(t::account::name(), Input::new(&name_input)))
+                    .child(crate::labelled("Password", Input::new(&password_input)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Free CubeLauncher account with cloud-synced skins in Wardrobe.")
+                    )
+                    .child(submit_button)
             )
     });
 }
@@ -538,15 +619,15 @@ pub fn open_add_account_dialog(backend_handle: &BackendHandle, window: &mut Wind
                             })
                     )
                     .child(
-                        Button::new("add-elyby-pick")
+                        Button::new("add-cubelauncher-pick")
                             .w_full()
                             .h_10()
                             .success()
                             .icon(PandoraIcon::Plus)
-                            .label("Ely.by")
+                            .label("CubeLauncher Account")
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
-                                open_add_elyby_dialog(&bh2, window, cx);
+                                open_cubelauncher_account_dialog(&bh2, window, cx);
                             })
                     )
                     .child(

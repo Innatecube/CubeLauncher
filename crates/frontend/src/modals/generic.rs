@@ -202,6 +202,7 @@ pub fn show_modal(
     });
 
     let modal_action_clone = modal_action.clone();
+    let auto_opened_url = Arc::new(std::sync::Mutex::new(None::<Arc<str>>));
     window.open_dialog(cx, move |dialog, window, cx| {
         _ = &task; // Keep task alive for refreshing
 
@@ -248,11 +249,18 @@ pub fn show_modal(
             if let Some(visit_url) = visit_url {
                 let url = Arc::clone(&visit_url.url);
 
-                // Auto-open in external browser on initial appearance
-                let auto_opened = window.use_keyed_state("modal-auto-open-browser", cx, |_, _| false);
-                if !*auto_opened.read(cx) {
+                // Auto-open each new URL in external browser once per modal
+                let should_open = {
+                    let mut last = auto_opened_url.lock().unwrap();
+                    if last.as_deref() != Some(url.as_ref()) {
+                        *last = Some(url.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_open {
                     cx.open_url(&url);
-                    auto_opened.update(cx, |opened, _| *opened = true);
                 }
 
                 let url_for_open = url.clone();

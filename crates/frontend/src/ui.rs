@@ -665,8 +665,8 @@ impl LauncherUI {
             let is_selected = Some(account.uuid) == selected_uuid;
             let account_uuid = account.uuid;
             let account_name = account.username(hide_usernames);
-            let badge_text = if account.is_elyby {
-                "ELY.BY"
+            let badge_text = if account.is_cubelauncher {
+                "CUBE"
             } else if account.offline {
                 "OFFLINE"
             } else {
@@ -1180,8 +1180,8 @@ impl Render for LauncherUI {
                 (
                     account.username(InterfaceConfig::get(cx).hide_usernames),
                     account.head.clone(),
-                    if account.is_elyby {
-                        Some("Ely.by")
+                    if account.is_cubelauncher {
+                        Some("CubeLauncher")
                     } else if account.offline {
                         Some("Offline")
                     } else {

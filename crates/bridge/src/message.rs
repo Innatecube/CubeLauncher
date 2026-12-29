@@ -288,9 +288,15 @@ pub enum MessageToBackend {
         name: Arc<str>,
         uuid: Uuid
     },
-    AddElyByAccount {
-        name: Arc<str>,
-        uuid: Uuid,
+    RegisterCubeLauncherAccount {
+        username: Arc<str>,
+        password: Arc<str>,
+        modal_action: ModalAction,
+    },
+    LoginCubeLauncherAccount {
+        username: Arc<str>,
+        password: Arc<str>,
+        modal_action: ModalAction,
     },
     SelectAccount {
         uuid: Uuid,

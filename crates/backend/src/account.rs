@@ -11,7 +11,7 @@ pub struct MinecraftLoginInfo {
     pub uuid: Uuid,
     pub username: Arc<str>,
     pub access_token: Option<MinecraftAccessToken>,
-    pub is_elyby: bool,
+    pub is_cubelauncher: bool,
     pub custom_skin: Option<UniqueBytes>,
 }
 
@@ -32,7 +32,7 @@ impl BackendAccountInfo {
                 uuid,
                 username: account.username.clone(),
                 offline: account.offline,
-                is_elyby: account.is_elyby,
+                is_cubelauncher: account.is_cubelauncher,
                 head: account.head.clone(),
             });
         }
@@ -49,7 +49,11 @@ pub struct BackendAccount {
     #[serde(default)]
     pub offline: bool,
     #[serde(default)]
-    pub is_elyby: bool,
+    pub is_cubelauncher: bool,
+    #[serde(default)]
+    pub access_token: Option<Arc<str>>,
+    #[serde(default)]
+    pub client_token: Option<Arc<str>>,
     pub head: Option<UniqueBytes>,
     #[serde(default)]
     pub custom_skin: Option<UniqueBytes>,
@@ -62,7 +66,9 @@ impl BackendAccount {
         Self {
             username: profile.name.clone(),
             offline: false,
-            is_elyby: false,
+            is_cubelauncher: false,
+            access_token: None,
+            client_token: None,
             head: None,
             custom_skin: None,
             custom_skin_variant: None,

@@ -259,44 +259,6 @@ impl Render for SkinsPage {
                         controls = t::skins::loading(&username).into_any_element();
                     }
                 }
-            } else if account.is_elyby {
-                match self.account_skins.get(&uuid) {
-                    Some(AccountSkinResult::Success { skin, variant }) => {
-                        active_skin = skin.clone();
-                        active_skin_variant = Some(*variant);
-                        controls = v_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(
-                                Button::new("open-elyby")
-                                    .w_full()
-                                    .label("Manage on Ely.by")
-                                    .info()
-                                    .small()
-                                    .compact()
-                                    .icon(PandoraIcon::Link)
-                                    .on_click(|_, _, cx| {
-                                        cx.open_url("https://ely.by/skin-manager");
-                                    })
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x758090))
-                                    .child("Ely.by does not support changing skins from third-party launchers. Use Manage on Ely.by to update your skin.")
-                            )
-                            .into_any_element();
-                    },
-                    Some(AccountSkinResult::UnableToLoadSkin) => {
-                        controls = t::skins::unable_to_load(&username).into_any_element();
-                    },
-                    _ => {
-                        if self.can_request_account_skin() {
-                            self.request_account_skin(uuid, cx);
-                        }
-                        controls = t::skins::loading(&username).into_any_element();
-                    }
-                }
             } else if self.applying_to_account == Some(uuid) {
                 if let Some(AccountSkinResult::Success { skin, variant }) = self.account_skins.get(&uuid) {
                     active_skin = skin.clone();
@@ -315,6 +277,70 @@ impl Render for SkinsPage {
                         .icon(Spinner::new())
                         .loading(true))
                     .into_any_element();
+            } else if account.is_cubelauncher {
+                match self.account_skins.get(&uuid) {
+                    Some(AccountSkinResult::Success { skin, variant }) => {
+                        active_skin = skin.clone();
+                        active_skin_variant = Some(*variant);
+                        let selected_variant = self.player_model_widget.read(cx).get_variant();
+                        let can_apply_changes = if let Some(skin) = skin {
+                            *skin != self.selected_skin || *variant != selected_variant
+                        } else {
+                            !self.selected_skin.is_empty()
+                        };
+                        controls = v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(Button::new("reset-changes")
+                                        .label(t::common::reset())
+                                        .disabled(!can_apply_changes)
+                                        .on_click({
+                                            let skin = skin.clone();
+                                            let variant = *variant;
+                                            cx.listener(move |page, _, _, cx| {
+                                                if let Some(skin) = skin.clone() {
+                                                    page.select_skin(skin, variant, cx);
+                                                }
+                                                cx.notify();
+                                            })
+                                        }))
+                                    .child(Button::new("apply-changes")
+                                        .flex_1()
+                                        .label(t::common::apply_changes())
+                                        .success()
+                                        .disabled(!can_apply_changes)
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            page.data.backend_handle.send(MessageToBackend::SetAccountSkin {
+                                                account: uuid,
+                                                skin: page.selected_skin.clone(),
+                                                variant: selected_variant
+                                            });
+                                            page.applying_to_account = Some(uuid);
+                                            page.request_account_skin(uuid, cx);
+                                            cx.notify();
+                                        })))
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x758090))
+                                    .child("Uploads directly to your CubeLauncher account and syncs in-game via authlib-injector.")
+                            )
+                            .into_any_element();
+                    },
+                    Some(AccountSkinResult::UnableToLoadSkin) => {
+                        controls = t::skins::unable_to_load(&username).into_any_element();
+                    },
+                    _ => {
+                        if self.can_request_account_skin() {
+                            self.request_account_skin(uuid, cx);
+                        }
+                        controls = t::skins::loading(&username).into_any_element();
+                    }
+                }
             } else {
                 match self.account_skins.get(&uuid) {
                     Some(AccountSkinResult::Success { skin, variant }) => {

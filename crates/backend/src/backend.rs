@@ -195,18 +195,6 @@ pub fn start(runtime: tokio::runtime::Runtime, launcher_dir: PathBuf, send: Fron
     runtime.block_on(async {
         state.send.send(state.account_info.write().get().create_update_message());
         state.load_all_instances().await;
-
-        let accounts: Vec<(Uuid, Arc<str>)> = {
-            let mut account_info = state.account_info.write();
-            account_info.get().accounts.iter()
-                .filter(|(_, a)| a.is_elyby && a.head.is_none())
-                .map(|(u, a)| (*u, a.username.clone()))
-                .collect()
-        };
-        for (uuid, username) in accounts {
-            let skin_url: Arc<str> = format!("http://skinsystem.ely.by/skins/{}.png", username).into();
-            crate::skin_manager::SkinManager::update_account(&state, uuid, skin_url);
-        }
     });
 
     runtime.spawn(state.start(recv, watcher_rx));
@@ -240,6 +228,8 @@ pub struct BackendStateFileWatching {
     symlink_src_to_links: HashMap<Arc<Path>, IndexSet<Arc<Path>>>,
     symlink_link_to_src: HashMap<Arc<Path>, Arc<Path>>,
 }
+
+pub const CUBELAUNCHER_AUTH_URL: &str = "https://cubelauncher-auth.cubelauncher.workers.dev";
 
 pub struct BackendState {
     pub self_handle: BackendHandle,
@@ -298,7 +288,25 @@ impl BackendState {
         // Pre-fetch version manifest
         self.meta.preload(MinecraftVersionManifestMetadataItem);
 
-        Arc::new(self).handle(recv, watcher_rx).await;
+        let state = Arc::new(self);
+
+        let accounts: Vec<Uuid> = {
+            let mut account_info = state.account_info.write();
+            account_info.get().accounts.iter()
+                .filter(|(_, a)| a.is_cubelauncher && a.head.is_none())
+                .map(|(u, _)| *u)
+                .collect()
+        };
+        for uuid in accounts {
+            let state_clone = Arc::clone(&state);
+            tokio::task::spawn(async move {
+                if let Some((skin_url, _)) = crate::backend_handler::fetch_cubelauncher_skin(&state_clone.http_client_provider.client(), uuid).await {
+                    crate::skin_manager::SkinManager::update_account(&state_clone, uuid, skin_url);
+                }
+            });
+        }
+
+        state.handle(recv, watcher_rx).await;
     }
 
     pub async fn load_all_instances(&self) {
@@ -1630,57 +1638,50 @@ impl BackendState {
     }
 
     pub async fn get_login_info(&self, modal_action: &ModalAction, instance_account: Option<Uuid>) -> Option<MinecraftLoginInfo> {
-        let (selected_account_opt, is_elyby_account) = {
+        let selected_account_opt = {
             let mut account_info = self.account_info.write();
             let account_info = account_info.get();
 
             if let Some(uuid) = instance_account.or(account_info.selected_account) {
                 if let Some(account) = account_info.accounts.get(&uuid) {
-                    if account.is_elyby {
-                        (Some((uuid, account.username.clone(), account.custom_skin.clone())), true)
+                    if account.is_cubelauncher {
+                        return Some(MinecraftLoginInfo {
+                            uuid,
+                            username: account.username.clone(),
+                            access_token: account.access_token.clone().map(MinecraftAccessToken::from_raw),
+                            is_cubelauncher: true,
+                            custom_skin: None,
+                        });
                     } else if account.offline {
                         return Some(MinecraftLoginInfo {
                             uuid,
                             username: account.username.clone(),
                             access_token: None,
-                            is_elyby: false,
+                            is_cubelauncher: false,
                             custom_skin: account.custom_skin.clone(),
                         });
                     } else {
-                        (Some((uuid, account.username.clone(), account.custom_skin.clone())), false)
+                        Some((uuid, account.username.clone(), account.custom_skin.clone()))
                     }
                 } else {
-                    (None, false)
+                    None
                 }
             } else {
-                (None, false)
+                None
             }
         };
-
-        if is_elyby_account {
-            if let Some((uuid, username, custom_skin)) = selected_account_opt {
-                return Some(MinecraftLoginInfo {
-                    uuid,
-                    username,
-                    access_token: None,
-                    is_elyby: true,
-                    custom_skin,
-                });
-            }
-            return None;
-        }
 
         let selected_account_with_name = selected_account_opt.map(|(u, name, skin)| (u, name, skin, false));
 
         let selected_account = selected_account_with_name.as_ref().map(|v| v.0);
         let Some((profile, access_token)) = self.login_flow(modal_action, selected_account).await else {
-            if let Some((uuid, username, custom_skin, is_elyby)) = selected_account_with_name {
+            if let Some((uuid, username, custom_skin, is_cubelauncher)) = selected_account_with_name {
                 self.send.send_error("Unable to log into Minecraft account, using offline mode...");
                 return Some(MinecraftLoginInfo {
                     uuid,
                     username,
                     access_token: None,
-                    is_elyby,
+                    is_cubelauncher,
                     custom_skin,
                 });
             }
@@ -1693,7 +1694,7 @@ impl BackendState {
             uuid: profile.id,
             username: profile.name.clone(),
             access_token: Some(access_token),
-            is_elyby: false,
+            is_cubelauncher: false,
             custom_skin,
         })
     }

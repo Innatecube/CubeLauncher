@@ -8,6 +8,10 @@ use url::Url;
 pub struct MinecraftAccessToken(pub(crate) Arc<str>);
 
 impl MinecraftAccessToken {
+    pub fn from_raw(secret: Arc<str>) -> Self {
+        Self(secret)
+    }
+
     pub fn secret(&self) -> &str {
         &self.0
     }

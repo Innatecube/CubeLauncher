@@ -103,7 +103,7 @@ impl Launcher {
             }
         }
 
-        log::info!("Downloading authlib-injector for Ely.by support...");
+        log::info!("Downloading authlib-injector for CubeLauncher account support...");
         if let Ok(res) = http_client.get("https://authlib-injector.yushi.moe/artifact/latest.json").send().await {
             if let Ok(json) = res.json::<serde_json::Value>().await {
                 if let Some(download_url) = json["download_url"].as_str() {
@@ -151,7 +151,7 @@ impl Launcher {
     ) -> Result<PandoraChild, LaunchError> {
         log::info!("Launching {:?}", dot_minecraft_path);
 
-        if login_info.is_elyby {
+        if login_info.is_cubelauncher {
             let injector_path = self.directories.libraries_dir.join("authlib-injector.jar");
             let _ = Self::ensure_authlib_injector(http_client, &injector_path).await;
         }
@@ -2590,25 +2590,15 @@ impl LaunchContext {
 
         if !has_gc_flag {
             if is_java_17_or_above {
+                // Client-tuned G1GC: short pause target (50ms) and avoid oversized
+                // server-style young-gen flags (G1NewSizePercent=30/40) that cause
+                // frame drops on 2-4 GB desktop heaps.
                 command.arg("-XX:+UseG1GC");
                 command.arg("-XX:+ParallelRefProcEnabled");
-                command.arg("-XX:MaxGCPauseMillis=200");
-                command.arg("-XX:+UnlockExperimentalVMOptions");
+                command.arg("-XX:MaxGCPauseMillis=50");
                 command.arg("-XX:+DisableExplicitGC");
                 command.arg("-XX:+PerfDisableSharedMem");
-                if max_mb >= 2048 {
-                    command.arg("-XX:G1NewSizePercent=30");
-                    command.arg("-XX:G1MaxNewSizePercent=40");
-                    command.arg("-XX:G1HeapRegionSize=8M");
-                    command.arg("-XX:G1ReservePercent=20");
-                    command.arg("-XX:G1HeapWastePercent=5");
-                    command.arg("-XX:G1MixedGCCountTarget=4");
-                    command.arg("-XX:InitiatingHeapOccupancyPercent=15");
-                    command.arg("-XX:G1MixedGCLiveThresholdPercent=90");
-                    command.arg("-XX:G1RSetUpdatingPauseTimePercent=5");
-                    command.arg("-XX:SurvivorRatio=32");
-                    command.arg("-XX:MaxTenuringThreshold=1");
-                }
+                command.arg("-XX:G1ReservePercent=10");
             } else {
                 command.arg("-XX:+UseG1GC");
             }
@@ -2618,10 +2608,10 @@ impl LaunchContext {
             command.arg(arg);
         }
 
-        if self.login_info.is_elyby {
+        if self.login_info.is_cubelauncher {
             let injector_path = self.libraries_dir.join("authlib-injector.jar");
             if injector_path.exists() {
-                command.arg(format!("-javaagent:{}=ely.by", injector_path.to_string_lossy()));
+                command.arg(format!("-javaagent:{}={}", injector_path.to_string_lossy(), crate::backend::CUBELAUNCHER_AUTH_URL));
                 command.arg("-Dauthlibinjector.mojangNamespace=enabled");
             }
         }
@@ -2815,8 +2805,6 @@ impl LaunchContext {
             ArgumentExpansionKey::AuthUuid => OsString::from(self.login_info.uuid.as_hyphenated().to_string()).into(),
             ArgumentExpansionKey::AuthAccessToken => OsStr::new(if let Some(access_token) = &self.login_info.access_token {
                 access_token.secret()
-            } else if self.login_info.is_elyby {
-                "elyby_offline_token"
             } else {
                 "offline"
             }).into(),
@@ -2825,7 +2813,7 @@ impl LaunchContext {
             ArgumentExpansionKey::VersionType => OsStr::new("release").into(),
             ArgumentExpansionKey::QuickPlayPath => OsStr::new("quickPlay/log.json").into(),
             ArgumentExpansionKey::UserProperties => OsStr::new("{}").into(),
-            ArgumentExpansionKey::UserType => OsStr::new(if self.login_info.is_elyby { "mojang" } else if self.login_info.access_token.is_some() { "msa" } else { "legacy" }).into(),
+            ArgumentExpansionKey::UserType => OsStr::new(if self.login_info.is_cubelauncher { "mojang" } else if self.login_info.access_token.is_some() { "msa" } else { "legacy" }).into(),
             ArgumentExpansionKey::ResolutionWidth => OsString::from(format!("{}", self.rule_context.custom_resolution.unwrap().0)).into(),
             ArgumentExpansionKey::ResolutionHeight => OsString::from(format!("{}", self.rule_context.custom_resolution.unwrap().1)).into(),
             ArgumentExpansionKey::QuickPlaySingleplayer => {

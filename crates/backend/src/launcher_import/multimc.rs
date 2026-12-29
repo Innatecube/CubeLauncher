@@ -312,7 +312,9 @@ async fn import_accounts_from_multimc(backend: &BackendState, import_job: &Impor
                         accounts.accounts.insert(profile.id, BackendAccount {
                             username: profile.name.clone(),
                             offline: false,
-                            is_elyby: false,
+                            is_cubelauncher: false,
+                            access_token: None,
+                            client_token: None,
                             head: None,
                             custom_skin: None,
                             custom_skin_variant: None,

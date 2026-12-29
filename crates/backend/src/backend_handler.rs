@@ -1435,7 +1435,9 @@ impl BackendState {
                     account_info.accounts.insert(uuid, BackendAccount {
                         username: name,
                         offline: true,
-                        is_elyby: false,
+                        is_cubelauncher: false,
+                        access_token: None,
+                        client_token: None,
                         head: None,
                         custom_skin: None,
                         custom_skin_variant: None,
@@ -1443,38 +1445,16 @@ impl BackendState {
                     account_info.selected_account = Some(uuid);
                 });
             },
-            MessageToBackend::AddElyByAccount { name, uuid } => {
+            MessageToBackend::RegisterCubeLauncherAccount { username, password, modal_action } => {
                 let backend = self.clone();
                 tokio::task::spawn(async move {
-                    let mut resolved_uuid = uuid;
-                    if let Ok(res) = backend.http_client_provider.client()
-                        .get(format!("http://skinsystem.ely.by/profile/{name}"))
-                        .send()
-                        .await
-                    {
-                        if let Ok(json) = res.json::<serde_json::Value>().await {
-                            if let Some(id_str) = json["id"].as_str() {
-                                if let Ok(u) = Uuid::parse_str(id_str) {
-                                    resolved_uuid = u;
-                                }
-                            }
-                        }
-                    }
-
-                    let mut account_info = backend.account_info.write();
-                    account_info.modify(|account_info| {
-                        account_info.accounts.insert(resolved_uuid, BackendAccount {
-                            username: name.clone(),
-                            offline: false,
-                            is_elyby: true,
-                            head: None,
-                            custom_skin: None,
-                            custom_skin_variant: None,
-                        });
-                        account_info.selected_account = Some(resolved_uuid);
-                    });
-                    let skin_url: Arc<str> = format!("http://skinsystem.ely.by/skins/{name}.png").into();
-                    SkinManager::update_account(&backend, resolved_uuid, skin_url);
+                    handle_cubelauncher_auth(&backend, "/api/register", username, password, modal_action).await;
+                });
+            },
+            MessageToBackend::LoginCubeLauncherAccount { username, password, modal_action } => {
+                let backend = self.clone();
+                tokio::task::spawn(async move {
+                    handle_cubelauncher_auth(&backend, "/api/login", username, password, modal_action).await;
                 });
             },
             MessageToBackend::SelectAccount { uuid } => {
@@ -1667,21 +1647,22 @@ impl BackendState {
             MessageToBackend::GetAccountSkin { account, result } => {
                 let backend = self.clone();
                 tokio::task::spawn(async move {
-                    let (custom_skin, custom_variant, is_elyby, is_offline, elyby_username) = {
+                    let (custom_skin, custom_variant, is_cubelauncher, is_offline) = {
                         let mut account_info = backend.account_info.write();
                         if let Some(acc) = account_info.get().accounts.get(&account) {
-                            (acc.custom_skin.clone(), acc.custom_skin_variant, acc.is_elyby, acc.offline, Some(acc.username.clone()))
+                            (acc.custom_skin.clone(), acc.custom_skin_variant, acc.is_cubelauncher, acc.offline)
                         } else {
-                            (None, None, false, false, None)
+                            (None, None, false, false)
                         }
                     };
 
-                    if is_elyby {
-                        if let Some(username) = elyby_username {
-                            let skin_url: Arc<str> = format!("http://skinsystem.ely.by/skins/{username}.png").into();
-                            SkinManager::frontend_request(&backend, skin_url, SkinVariant::Classic, result);
-                            return;
+                    if is_cubelauncher {
+                        if let Some((skin_url, variant)) = fetch_cubelauncher_skin(&backend.http_client_provider.client(), account).await {
+                            SkinManager::frontend_request(&backend, skin_url, variant, result);
+                        } else {
+                            _ = result.send(AccountSkinResult::Success { skin: None, variant: SkinVariant::Classic });
                         }
+                        return;
                     }
 
                     if let Some(skin) = custom_skin {
@@ -1710,18 +1691,70 @@ impl BackendState {
                 });
             },
             MessageToBackend::SetAccountSkin { account, skin, variant } => {
-                let (is_elyby, is_offline) = {
+                let (is_cubelauncher, is_offline, cl_token) = {
                     let mut account_info = self.account_info.write();
                     account_info
                         .get()
                         .accounts
                         .get(&account)
-                        .map(|a| (a.is_elyby, a.offline))
-                        .unwrap_or((false, false))
+                        .map(|a| (a.is_cubelauncher, a.offline, a.access_token.clone()))
+                        .unwrap_or((false, false, None))
                 };
 
-                if is_elyby {
-                    self.send.send_error("Ely.by does not allow changing skins from third-party launchers. Please use ely.by/skin-manager.");
+                if is_cubelauncher {
+                    let Some(access_token) = cl_token else {
+                        self.send.send_error("CubeLauncher account session expired. Please sign in again.");
+                        return;
+                    };
+                    use base64::Engine as _;
+                    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&*skin);
+                    let model = match variant {
+                        SkinVariant::Slim => "slim",
+                        _ => "classic",
+                    };
+                    let res = self.http_client_provider.client()
+                        .post(format!("{}/api/skin", crate::backend::CUBELAUNCHER_AUTH_URL))
+                        .bearer_auth(&*access_token)
+                        .json(&serde_json::json!({ "pngBase64": png_b64, "model": model }))
+                        .send()
+                        .await;
+                    match res {
+                        Ok(resp) if resp.status().is_success() => {
+                            self.account_info.write().modify(|info| {
+                                if let Some(acc) = info.accounts.get_mut(&account) {
+                                    if let Ok(image) = image::load_from_memory(&skin) {
+                                        let mut head = image.crop_imm(8, 8, 8, 8);
+                                        let head_overlay = image.crop_imm(40, 8, 8, 8);
+                                        image::imageops::overlay(&mut head, &head_overlay, 0, 0);
+                                        let mut head_bytes = Vec::new();
+                                        let mut cursor = std::io::Cursor::new(&mut head_bytes);
+                                        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                                            &mut cursor,
+                                            image::codecs::png::CompressionType::Best,
+                                            Default::default(),
+                                        );
+                                        if head.write_with_encoder(encoder).is_ok() {
+                                            acc.head = Some(schema::unique_bytes::UniqueBytes::new(&head_bytes));
+                                        }
+                                    }
+                                }
+                            });
+                            let msg = self.account_info.write().get().create_update_message();
+                            self.send.send(msg);
+                        },
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let body = resp.json::<serde_json::Value>().await.ok();
+                            let message = body
+                                .as_ref()
+                                .and_then(|v| v["errorMessage"].as_str())
+                                .unwrap_or("Skin upload rejected");
+                            self.send.send_error(format!("Skin upload failed ({status}): {message}"));
+                        },
+                        Err(err) => {
+                            self.send.send_error(format!("Skin upload failed: {err}"));
+                        },
+                    }
                     return;
                 }
 
@@ -1834,12 +1867,12 @@ impl BackendState {
             MessageToBackend::GetAccountCapes { account, result } => {
                 let backend = self.clone();
                 tokio::task::spawn(async move {
-                    let is_elyby = {
+                    let is_cubelauncher = {
                         let mut account_info = backend.account_info.write();
-                        account_info.get().accounts.get(&account).map(|a| a.is_elyby).unwrap_or(false)
+                        account_info.get().accounts.get(&account).map(|a| a.is_cubelauncher).unwrap_or(false)
                     };
 
-                    if is_elyby {
+                    if is_cubelauncher {
                         _ = result.send(AccountCapesResult::Success { capes: Vec::new() });
                         return;
                     }
@@ -2779,4 +2812,155 @@ fn create_update_install_file(
             }))
         },
     }
+}
+
+pub async fn fetch_cubelauncher_skin(
+    client: &reqwest::Client,
+    uuid: Uuid,
+) -> Option<(Arc<str>, SkinVariant)> {
+    let url = format!(
+        "{}/sessionserver/session/minecraft/profile/{}?unsigned=true",
+        crate::backend::CUBELAUNCHER_AUTH_URL,
+        uuid.simple()
+    );
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    let props = json.get("properties")?.as_array()?;
+    let textures_b64 = props
+        .iter()
+        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("textures"))
+        .and_then(|p| p.get("value"))
+        .and_then(|v| v.as_str())?;
+
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(textures_b64).ok()?;
+    let textures_json: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let skin = textures_json.get("textures")?.get("SKIN")?;
+    let skin_url = skin.get("url")?.as_str()?;
+    let model = skin
+        .get("metadata")
+        .and_then(|m| m.get("model"))
+        .and_then(|m| m.as_str());
+    let variant = if model == Some("slim") {
+        SkinVariant::Slim
+    } else {
+        SkinVariant::Classic
+    };
+    Some((Arc::from(skin_url), variant))
+}
+
+async fn handle_cubelauncher_auth(
+    backend: &Arc<BackendState>,
+    endpoint: &str,
+    username: Arc<str>,
+    password: Arc<str>,
+    modal_action: ModalAction,
+) {
+    let tracker = modal_action.push_tracker(if endpoint == "/api/register" {
+        "Creating CubeLauncher account...".into()
+    } else {
+        "Signing in to CubeLauncher...".into()
+    });
+
+    let url = format!("{}{}", crate::backend::CUBELAUNCHER_AUTH_URL, endpoint);
+    let response = backend
+        .http_client_provider
+        .client()
+        .post(url)
+        .json(&serde_json::json!({
+            "username": &*username,
+            "password": &*password,
+        }))
+        .send()
+        .await;
+
+    let resp = match response {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracker.set_finished(ProgressTrackerFinishType::Error);
+            modal_action.set_finished_with_error(format!("Unable to reach CubeLauncher auth server: {err}").into());
+            return;
+        },
+    };
+
+    let status = resp.status();
+    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+
+    if !status.is_success() {
+        let msg = body
+            .get("errorMessage")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Authentication failed");
+        tracker.set_finished(ProgressTrackerFinishType::Error);
+        modal_action.set_finished_with_error(msg.into());
+        return;
+    }
+
+    let Some(profile) = body.get("selectedProfile") else {
+        tracker.set_finished(ProgressTrackerFinishType::Error);
+        modal_action.set_finished_with_error("Auth server returned an invalid response (missing profile).".into());
+        return;
+    };
+
+    let Some(id_str) = profile.get("id").and_then(|v| v.as_str()) else {
+        tracker.set_finished(ProgressTrackerFinishType::Error);
+        modal_action.set_finished_with_error("Auth server returned an invalid response (missing profile id).".into());
+        return;
+    };
+    let Ok(uuid) = Uuid::try_parse(id_str) else {
+        tracker.set_finished(ProgressTrackerFinishType::Error);
+        modal_action.set_finished_with_error("Auth server returned an invalid UUID.".into());
+        return;
+    };
+    let display_name: Arc<str> = profile
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(Arc::from)
+        .unwrap_or(username);
+    let access_token: Option<Arc<str>> = body
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(Arc::from);
+    let client_token: Option<Arc<str>> = body
+        .get("clientToken")
+        .and_then(|v| v.as_str())
+        .map(Arc::from);
+
+    if access_token.is_none() {
+        tracker.set_finished(ProgressTrackerFinishType::Error);
+        modal_action.set_finished_with_error("Auth server returned an invalid response (missing token).".into());
+        return;
+    }
+
+    let update_msg = {
+        let mut account_info = backend.account_info.write();
+        account_info.modify(|info| {
+            info.accounts.insert(
+                uuid,
+                BackendAccount {
+                    username: display_name,
+                    offline: false,
+                    is_cubelauncher: true,
+                    access_token,
+                    client_token,
+                    head: None,
+                    custom_skin: None,
+                    custom_skin_variant: None,
+                },
+            );
+            info.selected_account = Some(uuid);
+        });
+        account_info.get().create_update_message()
+    };
+    backend.send.send(update_msg);
+
+    if let Some((skin_url, _)) = fetch_cubelauncher_skin(&backend.http_client_provider.client(), uuid).await {
+        SkinManager::update_account(backend, uuid, skin_url);
+    }
+
+    tracker.set_finished(ProgressTrackerFinishType::Normal);
+    modal_action.set_finished();
 }

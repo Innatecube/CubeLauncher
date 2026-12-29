@@ -7,6 +7,6 @@ pub struct Account {
     pub uuid: Uuid,
     pub username: Arc<str>,
     pub offline: bool,
-    pub is_elyby: bool,
+    pub is_cubelauncher: bool,
     pub head: Option<UniqueBytes>,
 }
